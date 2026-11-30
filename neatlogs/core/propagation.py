@@ -18,12 +18,39 @@ from typing import Any, Dict, Iterator, Mapping, MutableMapping, Optional
 
 from opentelemetry import context as context_api
 from opentelemetry import trace as otel_trace
-from opentelemetry.propagators.textmap import default_getter
+from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 # Explicit W3C helpers must not depend on a host's global propagator or export
 # unrelated baggage. Keep both propagation directions private and deterministic.
 _W3C_PROPAGATOR = TraceContextTextMapPropagator()
+
+
+class _CaseInsensitiveGetter(Getter):
+    """HTTP header names are case-insensitive, but plain dicts are not."""
+
+    def get(self, carrier: Any, key: str) -> Optional[list]:
+        wanted = key.lower()
+        try:
+            values = [v for k, v in carrier.items() if str(k).lower() == wanted]
+        except Exception:
+            return None
+        out = []
+        for value in values:
+            if isinstance(value, (list, tuple)):
+                out.extend(str(v) for v in value)
+            elif value is not None:
+                out.append(str(value))
+        return out or None
+
+    def keys(self, carrier: Any) -> list:
+        try:
+            return list(carrier.keys())
+        except Exception:
+            return []
+
+
+_HEADER_GETTER = _CaseInsensitiveGetter()
 
 
 def _has_traceparent(carrier: Any) -> bool:
@@ -143,7 +170,7 @@ def extract_trace_context(
     try:
         # Extract the remote span into a bare context (never the active one).
         remote_ctx = _W3C_PROPAGATOR.extract(
-            carrier, context=context_api.Context(), getter=default_getter
+            carrier, context=context_api.Context(), getter=_HEADER_GETTER
         )
         remote_span = otel_trace.get_current_span(remote_ctx)
         sc = remote_span.get_span_context()

@@ -1,5 +1,6 @@
 import asyncio
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
@@ -13,7 +14,11 @@ from neatlogs._wrap_utils import set_neatlogs_provider
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["ainvoke", "_ainvoke_with_retry"])
 @pytest.mark.parametrize("outcome", ["cancel", "ok", "error"])
-async def test_model_terminal_paths(method, outcome):
+async def test_model_terminal_paths(method, outcome, monkeypatch):
+    # The production hook only needs the base class import for these stub models.
+    base = ModuleType("agno.models.base")
+    base.Model = type("BaseModel", (), {})
+    monkeypatch.setitem(sys.modules, "agno.models.base", base)
     entered = asyncio.Event()
     marker = RuntimeError("provider error")
 

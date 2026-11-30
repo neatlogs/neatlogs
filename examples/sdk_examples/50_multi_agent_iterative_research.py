@@ -59,12 +59,16 @@ def main():
         with trace("iterative_research_workflow", kind="WORKFLOW"):
             llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.7)
             
-            tavily_tool = TavilySearchResults(
-                max_results=5,
-                search_depth="advanced",
-                name="web_search",
-                description="Search the web for current information on quantum computing and technology"
-            )
+            from examples.sdk_examples.monid_tavily import monid_search_tool
+
+            tavily_tool = monid_search_tool()
+            if tavily_tool is None:
+                tavily_tool = TavilySearchResults(
+                    max_results=5,
+                    search_depth="advanced",
+                    name="web_search",
+                    description="Search the web for current information on quantum computing and technology"
+                )
             tools = [tavily_tool]
             llm_with_tools = llm.bind_tools(tools)
 

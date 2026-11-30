@@ -349,6 +349,12 @@ NEATLOGS_ENDPOINT=https://ingest.neatlogs.com   # optional — this is the defau
 
 Get your API key from the [NeatLogs dashboard](https://app.neatlogs.com). Full `init()` options: [reference](https://docs.neatlogs.com/reference/init-reference).
 
+### Using Monid (optional)
+
+The iterative research SDK example can fetch Tavily search results through Monid.
+Export `MONID_API_KEY` before running the example to use Monid for its web search.
+See the [Monid docs](https://docs.monid.ai) for details.
+
 ### Doctor diagnostics
 
 Validate the SDK's final normalized and masked telemetry envelope without sending data:

@@ -708,6 +708,9 @@ def _patch_model_class(target=None) -> None:
                     token = attach_as_current(span)
                     try:
                         result = await orig(self, *a, **k)
+                    except asyncio.CancelledError:
+                        _cancelled(span)
+                        raise
                     except Exception as e:
                         _err(span, e)
                         raise

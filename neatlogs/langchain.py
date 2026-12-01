@@ -26,6 +26,7 @@ from ._wrap_utils import (
     get_tracer,
     serialize,
 )
+from .core.google_usage import mark_completion_includes_reasoning
 
 
 def _span_in_ctx(span: Any, base_ctx: Any):
@@ -183,6 +184,20 @@ def _message_token_usage(response: Any) -> Dict[str, Any]:
             except TypeError:
                 continue
     return aggregated
+
+
+def _completion_excludes_reasoning(usage: Dict[str, Any]) -> bool:
+    """Whether reasoning is counted outside completion, as ChatVertexAI reports Gemini thinking."""
+    counts = [
+        usage.get(key)
+        for key in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens")
+    ]
+    if not all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts):
+        return False
+    prompt, completion, reasoning, total = counts
+    return (
+        reasoning > 0 and prompt + completion != total and prompt + completion + reasoning == total
+    )
 
 
 def _extract_token_usage(response: Any, llm_output: Dict[str, Any]) -> Dict[str, Any]:
@@ -510,6 +525,9 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         llm_output = getattr(response, "llm_output", None) or {}
         token_usage = _extract_token_usage(response, llm_output)
         if token_usage:
+            if _completion_excludes_reasoning(token_usage):
+                token_usage["completion_tokens"] += token_usage["reasoning_tokens"]
+                mark_completion_includes_reasoning(span)
             if "prompt_tokens" in token_usage:
                 span.set_attribute("neatlogs.llm.token_count.prompt", token_usage["prompt_tokens"])
             if "completion_tokens" in token_usage:

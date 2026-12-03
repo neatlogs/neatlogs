@@ -22,6 +22,7 @@ underlying model vendor (openai / anthropic / google / ...), inferred from the
 ``vendor/model`` slug OpenRouter uses for model ids.
 """
 
+import asyncio
 import time
 from typing import Any, List, Optional
 
@@ -259,6 +260,11 @@ def _patch_chat(chat: Any) -> None:
             start = time.perf_counter()
             try:
                 response = await orig_send_async(*args, **kwargs)
+            except asyncio.CancelledError:
+                span.set_attribute("neatlogs.stream.cancelled", True)
+                span.set_status(StatusCode.UNSET)
+                span.end()
+                raise
             except Exception as e:
                 _err(span, e)
                 raise
@@ -459,6 +465,11 @@ def _patch_responses(responses: Any) -> None:
             start = time.perf_counter()
             try:
                 response = await orig_send_async(*args, **kwargs)
+            except asyncio.CancelledError:
+                span.set_attribute("neatlogs.stream.cancelled", True)
+                span.set_status(StatusCode.UNSET)
+                span.end()
+                raise
             except Exception as e:
                 _err(span, e)
                 raise

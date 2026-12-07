@@ -63,6 +63,7 @@ _owns_tracer_provider = False  # True only when neatlogs created the provider (s
 
 
 _log_provider = None
+_stdlib_log_handler = None
 _span_processor = None
 _quiet_run_hints: List[str] = []
 _transport_span_processors = []
@@ -746,27 +747,19 @@ def init(
                 )
             )
         )
-        try:
-            import logging as _stdlib_logging
+        import logging as _stdlib_logging
 
-            from opentelemetry.instrumentation.logging import LoggingInstrumentor
+        from .core.log import NeatlogsLoggingHandler
 
-            _stdlib_level = getattr(_stdlib_logging, log_level.upper(), _stdlib_logging.WARNING)
-            LoggingInstrumentor().instrument(
-                log_level=_stdlib_level,
-                logger_provider=_log_provider,
+        global _stdlib_log_handler
+        _stdlib_level = getattr(_stdlib_logging, log_level.upper(), _stdlib_logging.WARNING)
+        _stdlib_log_handler = NeatlogsLoggingHandler(get_log_provider, level=_stdlib_level)
+        _stdlib_logging.getLogger().addHandler(_stdlib_log_handler)
+        if debug:
+            logger.debug(
+                "Neatlogs log capture enabled "
+                f"(logging.* at {log_level.upper()}+, endpoint: {logs_endpoint})"
             )
-            if debug:
-                logger.debug(
-                    "Neatlogs log capture enabled "
-                    f"(logging.* at {log_level.upper()}+, endpoint: {logs_endpoint})"
-                )
-        except ImportError:
-            if debug:
-                logger.debug(
-                    "opentelemetry-instrumentation-logging not installed — "
-                    "Install with: pip install opentelemetry-instrumentation-logging"
-                )
     elif debug:
         logger.debug("Log capture disabled (pass capture_logs=True to enable)")
 
@@ -1217,15 +1210,13 @@ def _perform_shutdown(
             success = False
 
     def uninstrument_logging() -> None:
-        # Only undo the logging patch NeatLogs installed. Touching an
-        # unconfigured or foreign instrumentor violates provider ownership.
-        if log_provider is not None:
-            try:
-                from opentelemetry.instrumentation.logging import LoggingInstrumentor
+        # Only remove the handler NeatLogs installed; foreign handlers stay.
+        global _stdlib_log_handler
+        if _stdlib_log_handler is not None:
+            import logging as _stdlib_logging
 
-                LoggingInstrumentor().uninstrument()
-            except Exception:
-                pass
+            _stdlib_logging.getLogger().removeHandler(_stdlib_log_handler)
+            _stdlib_log_handler = None
 
     completed, result = bounded_call(
         uninstrument_logging,

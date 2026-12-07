@@ -7,12 +7,13 @@ from __future__ import annotations
 import io
 import logging as _stdlib_logging
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from opentelemetry._logs import LogRecord, SeverityNumber
 
-# Loggers used internally — LoggingInstrumentor routes these to NeatlogsLogExporter
+# Loggers used internally — NeatlogsLoggingHandler routes these to the NeatLogs log pipeline
 _user_logger = _stdlib_logging.getLogger("neatlogs.user")
 _stdout_logger = _stdlib_logging.getLogger("neatlogs.stdout")
 
@@ -154,10 +155,85 @@ def log(msg_template: str, /, level: str = "info", **data: Any) -> None:
     otel_logger.emit(LogRecord(**record_kwargs))
 
 
+_STDLIB_SEVERITY: tuple[tuple[int, SeverityNumber], ...] = (
+    (_stdlib_logging.CRITICAL, SeverityNumber.FATAL),
+    (_stdlib_logging.ERROR, SeverityNumber.ERROR),
+    (_stdlib_logging.WARNING, SeverityNumber.WARN),
+    (_stdlib_logging.INFO, SeverityNumber.INFO),
+    (_stdlib_logging.DEBUG, SeverityNumber.DEBUG),
+)
+_INTERNAL_LOGGERS = ("neatlogs", "opentelemetry")
+
+
+class NeatlogsLoggingHandler(_stdlib_logging.Handler):
+    """Send Python ``logging`` records to the NeatLogs log pipeline.
+
+    Each record is attached to the active NeatLogs span, like ``neatlogs.log()``.
+    OpenTelemetry's LoggingHandler resolves the global logger provider and the
+    global current span, which isolated NeatLogs never sets, so it dropped them.
+    """
+
+    def __init__(
+        self, resolve_provider: Callable[[], Any], level: int = _stdlib_logging.NOTSET
+    ) -> None:
+        super().__init__(level)
+        self._resolve_provider = resolve_provider
+        self._emitting = threading.local()
+
+    def emit(self, record: _stdlib_logging.LogRecord) -> None:
+        if record.name != _stdout_logger.name and record.name.split(".")[0] in _INTERNAL_LOGGERS:
+            return
+        if getattr(self._emitting, "active", False):
+            return
+        self._emitting.active = True
+        try:
+            from .._wrap_utils import active_neatlogs_context, get_active_client
+
+            client = get_active_client()
+            if client is not None:
+                provider = client.log_provider if client._is_running() else None
+            else:
+                provider = self._resolve_provider()
+            if provider is None:
+                return
+            attributes: dict[str, Any] = {
+                "log.level": record.levelname.lower(),
+                "code.filepath": record.pathname,
+                "code.lineno": record.lineno,
+                "code.function": record.funcName,
+            }
+            if record.exc_info and record.exc_info[0] is not None:
+                attributes["exception.type"] = record.exc_info[0].__name__
+                attributes["exception.message"] = str(record.exc_info[1])
+                attributes["exception.stacktrace"] = (
+                    self.formatter.formatException(record.exc_info)
+                    if self.formatter
+                    else _stdlib_logging.Formatter().formatException(record.exc_info)
+                )
+            record_kwargs: dict[str, Any] = {
+                "timestamp": int(record.created * 1_000_000_000),
+                "severity_number": next(
+                    (severity for floor, severity in _STDLIB_SEVERITY if record.levelno >= floor),
+                    SeverityNumber.TRACE,
+                ),
+                "severity_text": record.levelname,
+                "body": record.getMessage(),
+                "attributes": attributes,
+            }
+            log_context = active_neatlogs_context()
+            if log_context is not None:
+                record_kwargs["context"] = log_context
+            provider.get_logger(record.name).emit(LogRecord(**record_kwargs))
+        except Exception:
+            self.handleError(record)
+        finally:
+            self._emitting.active = False
+
+
 class _CaptureStdoutContext:
     """
     Context manager that intercepts stdout and routes each line through
-    Python's logging module (neatlogs.stdout logger), which LoggingInstrumentor
+    Python's logging module (neatlogs.stdout logger), which NeatlogsLoggingHandler
     bridges to OTel LogRecords → NeatlogsLogExporter → ClickHouse LOG spans.
 
     Used internally by @span(capture_stdout=True) and
@@ -183,8 +259,8 @@ class _CaptureStdoutContext:
 class _LineBufferedLogWriter(io.TextIOBase):
     """
     A stdout replacement that buffers output line-by-line and emits each line
-    to _stdout_logger (neatlogs.stdout). LoggingInstrumentor captures these
-    via its LoggingHandler and converts them to OTel LogRecords.
+    to _stdout_logger (neatlogs.stdout). NeatlogsLoggingHandler captures these
+    and converts them to OTel LogRecords.
 
     Also mirrors output to the real stdout so developers still see it in their
     terminal.

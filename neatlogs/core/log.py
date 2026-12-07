@@ -220,9 +220,11 @@ class NeatlogsLoggingHandler(_stdlib_logging.Handler):
                 "body": record.getMessage(),
                 "attributes": attributes,
             }
+            # Without a NeatLogs span the record would inherit the host's current span.
             log_context = active_neatlogs_context()
-            if log_context is not None:
-                record_kwargs["context"] = log_context
+            if log_context is None:
+                return
+            record_kwargs["context"] = log_context
             provider.get_logger(record.name).emit(LogRecord(**record_kwargs))
         except Exception:
             self.handleError(record)

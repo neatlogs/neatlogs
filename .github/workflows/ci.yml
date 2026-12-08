@@ -77,6 +77,8 @@ jobs:
             module: openlit
           - package: traceloop-sdk
             module: traceloop.sdk
+            # traceloop-sdk 0.63.1 imports LogExporter, which OpenTelemetry 1.46 removed.
+            constraint: '"opentelemetry-sdk<1.46"'
           - package: arize-phoenix-otel
             module: phoenix.otel
           - package: braintrust
@@ -97,7 +99,7 @@ jobs:
         run: |
           python -m pip install -e .
           python -m pip install -r .github/requirements-test.txt
-          python -m pip install "${{ matrix.package }}"
+          python -m pip install "${{ matrix.package }}" ${{ matrix.constraint }}
 
       - name: Import and private-provider coexistence
         run: python -m pytest -p pytest_asyncio.plugin -q tests/compatibility

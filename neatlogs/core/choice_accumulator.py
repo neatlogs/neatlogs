@@ -43,6 +43,14 @@ def _string(value: Any) -> str:
         return str(value or "")
 
 
+def _release_upload_token(record: dict[str, Any]) -> None:
+    """Free the staged upload slot of a media record that won't be exported on the span."""
+    token = record.get("upload_token")
+    store = current_media_store()
+    if isinstance(token, str) and store is not None:
+        store.release(token)
+
+
 @dataclass
 class _ToolCall:
     id: str = ""
@@ -383,7 +391,10 @@ class ChoiceAccumulator:
             dropped = self.choices[choice_index].media_records_dropped
             for media_index, record in enumerate(records):
                 if room is not None and len(record) > room:
-                    dropped += len(records) - media_index
+                    omitted = records[media_index:]
+                    dropped += len(omitted)
+                    for record_omitted in omitted:
+                        _release_upload_token(record_omitted)
                     room = 0
                     break
                 if room is not None:
@@ -404,17 +415,11 @@ class ChoiceAccumulator:
         for record in records:
             identity = (record.get("sha256"), record.get("reference"), record.get("type"))
             if identity in identities:
-                token = record.get("upload_token")
-                store = current_media_store()
-                if isinstance(token, str) and store is not None:
-                    store.release(token)
+                _release_upload_token(record)
                 continue
             if len(choice.media_records) >= MAX_MEDIA_RECORDS_PER_CHOICE:
                 choice.media_records_dropped += 1
-                token = record.get("upload_token")
-                store = current_media_store()
-                if isinstance(token, str) and store is not None:
-                    store.release(token)
+                _release_upload_token(record)
                 continue
             choice.media_records.append(record)
             identities.add(identity)

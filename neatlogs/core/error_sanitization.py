@@ -12,8 +12,9 @@ _QUOTED = re.compile(
     r"(?P<escaped>\\+[\"']).*?(?P=escaped)|%22.*?%22|%27.*?%27)",
     re.I | re.S,
 )
+_SCHEMES = r"(?:Bearer|Basic|Token|ApiKey|Api-Key|OAuth|Negotiate|NTLM)"
 _UNQUOTED = re.compile(
-    rf"(?P<prefix>{_PREFIX})(?:(?P<scheme>(?:Bearer|Basic)(?:\s|%20)+)|(?!(?:Bearer|Basic)(?:\s|%20)+))"
+    rf"(?P<prefix>{_PREFIX})(?:(?P<scheme>{_SCHEMES}(?:\s|%20)+)|(?!{_SCHEMES}(?:\s|%20)+))"
     r"(?!\[REDACTED\]|%5bREDACTED%5d)"
     r"(?(encoded)(?:(?!%26|%22|%27|%2c|%7d|%5d)[^\s&\"'\\,;}\])<>])+|[^\s&\"'\\,;}\])<>]+)",
     re.I,

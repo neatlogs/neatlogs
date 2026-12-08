@@ -63,6 +63,7 @@ _owns_tracer_provider = False  # True only when neatlogs created the provider (s
 
 
 _log_provider = None
+_stdlib_log_handler = None
 _span_processor = None
 _quiet_run_hints: List[str] = []
 _transport_span_processors = []
@@ -703,7 +704,12 @@ def init(
     # neatlogs.log(), capture_stdout=True, and logging.* auto-capture all require
     # capture_logs=True. When False, nothing is captured as LOG spans.
     global _log_provider
-    if capture_logs:
+    if capture_logs and disable_export_resolved:
+        # Same gate as spans: a private provider with no exporter, and no root logging handler.
+        _log_provider = LoggerProvider(resource=resource)
+        if debug:
+            logger.debug("Export disabled — logs stay in process and logging.* is not captured")
+    elif capture_logs:
         from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 
         from .core.log_exporter import NeatlogsLogFilter
@@ -746,27 +752,20 @@ def init(
                 )
             )
         )
-        try:
-            import logging as _stdlib_logging
+        import logging as _stdlib_logging
 
-            from opentelemetry.instrumentation.logging import LoggingInstrumentor
+        from .core.log import NeatlogsLoggingHandler
 
-            _stdlib_level = getattr(_stdlib_logging, log_level.upper(), _stdlib_logging.WARNING)
-            LoggingInstrumentor().instrument(
-                log_level=_stdlib_level,
-                logger_provider=_log_provider,
+        global _stdlib_log_handler
+        _detach_stdlib_log_handler()
+        _stdlib_level = getattr(_stdlib_logging, log_level.upper(), _stdlib_logging.WARNING)
+        _stdlib_log_handler = NeatlogsLoggingHandler(get_log_provider, level=_stdlib_level)
+        _stdlib_logging.getLogger().addHandler(_stdlib_log_handler)
+        if debug:
+            logger.debug(
+                "Neatlogs log capture enabled "
+                f"(logging.* at {log_level.upper()}+, endpoint: {logs_endpoint})"
             )
-            if debug:
-                logger.debug(
-                    "Neatlogs log capture enabled "
-                    f"(logging.* at {log_level.upper()}+, endpoint: {logs_endpoint})"
-                )
-        except ImportError:
-            if debug:
-                logger.debug(
-                    "opentelemetry-instrumentation-logging not installed — "
-                    "Install with: pip install opentelemetry-instrumentation-logging"
-                )
     elif debug:
         logger.debug("Log capture disabled (pass capture_logs=True to enable)")
 
@@ -1020,6 +1019,16 @@ def shutdown(
             _shutdown_condition.notify_all()
 
 
+def _detach_stdlib_log_handler() -> None:
+    """Remove the root handler NeatLogs installed; foreign handlers stay."""
+    global _stdlib_log_handler
+    handler, _stdlib_log_handler = _stdlib_log_handler, None
+    if handler is not None:
+        import logging as _stdlib_logging
+
+        _stdlib_logging.getLogger().removeHandler(handler)
+
+
 def _perform_shutdown(
     timeout_millis: int,
     termination_reason: str,
@@ -1039,6 +1048,8 @@ def _perform_shutdown(
         pass
 
     _restore_shutdown_signal_handlers()
+    # Before any bounded step, so a timed-out shutdown cannot leave it installed for re-init.
+    _detach_stdlib_log_handler()
 
     success = True
     deadline = time.monotonic() + max(0, timeout_millis) / 1000
@@ -1215,27 +1226,6 @@ def _perform_shutdown(
         else:
             logger.error("Wrapper bootstrap shutdown failed or timed out: %s", result)
             success = False
-
-    def uninstrument_logging() -> None:
-        # Only undo the logging patch NeatLogs installed. Touching an
-        # unconfigured or foreign instrumentor violates provider ownership.
-        if log_provider is not None:
-            try:
-                from opentelemetry.instrumentation.logging import LoggingInstrumentor
-
-                LoggingInstrumentor().uninstrument()
-            except Exception:
-                pass
-
-    completed, result = bounded_call(
-        uninstrument_logging,
-        deadline,
-        synchronous=synchronous,
-        worker=shutdown_worker,
-    )
-    if not completed:
-        logger.debug("Logging uninstrument timed out: %s", result)
-        success = False
 
     # Reverse the framework/provider instrumentation so a later init() (or a test
     # re-init with a fresh TracerProvider) rebinds cleanly instead of leaving the

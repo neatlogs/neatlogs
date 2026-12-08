@@ -497,5 +497,56 @@ def test_streamed_media_accumulation_is_deduplicated_and_bounded(
     accumulator.apply(span)
     span.end()
 
-    attributes = in_memory_span_exporter.get_finished_spans()[0].attributes
-    assert attributes["neatlogs.llm.output_messages.0.media_dropped_count"] == 6
+    finished = in_memory_span_exporter.get_finished_spans()[0]
+    attributes = finished.attributes
+    written = {key.split(".")[5] for key in attributes if ".media." in key}
+    # Media fills only the room under the span's attribute limit, so nothing is evicted or refused,
+    # and every record that is not written is counted.
+    assert finished.dropped_attributes == 0
+    assert written
+    assert attributes["neatlogs.llm.output_messages.0.media_dropped_count"] == (
+        MAX_MEDIA_RECORDS_PER_CHOICE + 6 - len(written)
+    )
+
+
+def test_media_heavy_stream_keeps_content_tool_calls_and_usage(
+    tracer_provider, in_memory_span_exporter
+):
+    span = tracer_provider.get_tracer("neatlogs.test").start_span("media-stream")
+    accumulator = ChoiceAccumulator()
+    for index in range(MAX_MEDIA_RECORDS_PER_CHOICE):
+        media = {"type": "image_url", "image_url": {"url": f"https://media.test/{index}.png"}}
+        accumulator.add_chunk(span, _chunk([{"index": 0, "delta": {"content": [media]}}]))
+    accumulator.add_chunk(
+        span,
+        _chunk(
+            [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            usage={"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+            model="gpt-test",
+        ),
+    )
+    accumulator.apply(span)
+    span.end()
+
+    finished = in_memory_span_exporter.get_finished_spans()[0]
+    attributes = finished.attributes
+    assert finished.dropped_attributes == 0
+    assert attributes["neatlogs.llm.finish_reason"] == "tool_calls"
+    assert attributes["neatlogs.llm.tool_calls.0.name"] == "lookup"
+    assert attributes["neatlogs.llm.model_name"] == "gpt-test"
+    assert attributes["neatlogs.llm.token_count.total"] == 18

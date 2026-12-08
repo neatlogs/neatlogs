@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 from opentelemetry.trace import StatusCode
@@ -282,34 +283,38 @@ class ChoiceAccumulator:
             )
 
     def apply(self, span: Any) -> None:
+        # Essentials are buffered and written before media details, and media fills only the
+        # room left under the span's attribute limit. OpenTelemetry evicts the oldest attribute
+        # when a span is full before 1.46 and refuses new ones from 1.46, so exceeding the
+        # limit would lose content, tool calls or usage on one version or the other.
+        essentials: dict[str, Any] = {}
+        put = essentials.__setitem__
+        media: list[tuple[int, list[dict[str, Any]]]] = []
         indexes = sorted(self.choices)
         flattened_tool_index = 0
         for choice_index in indexes:
             choice = self.choices[choice_index]
             prefix = f"neatlogs.llm.output_messages.{choice_index}"
-            span.set_attribute(f"{prefix}.role", choice.role)
+            put(f"{prefix}.role", choice.role)
             content = choice.content.value()
             if content:
-                span.set_attribute(f"{prefix}.content", content)
+                put(f"{prefix}.content", content)
             reasoning = choice.reasoning.value()
             if reasoning:
-                span.set_attribute(f"{prefix}.thinking", reasoning)
+                put(f"{prefix}.thinking", reasoning)
             unique_media = {
                 (record.get("sha256"), record.get("reference"), record.get("type")): record
                 for record in choice.media_records
             }
-            for media_index, record in enumerate(unique_media.values()):
-                for key, item in record.items():
-                    span.set_attribute(f"{prefix}.media.{media_index}.{key}", item)
-            if choice.media_records_dropped:
-                span.set_attribute(f"{prefix}.media_dropped_count", choice.media_records_dropped)
+            if unique_media or choice.media_records_dropped:
+                media.append((choice_index, list(unique_media.values())))
             if choice.finish_reason is not None:
-                span.set_attribute(
+                put(
                     f"neatlogs.llm.choices.{choice_index}.finish_reason",
                     choice.finish_reason,
                 )
                 if choice_index == indexes[0]:
-                    span.set_attribute("neatlogs.llm.finish_reason", choice.finish_reason)
+                    put("neatlogs.llm.finish_reason", choice.finish_reason)
             for tool_index in sorted(choice.tool_calls):
                 tool = choice.tool_calls[tool_index]
                 if not tool.id:
@@ -322,31 +327,73 @@ class ChoiceAccumulator:
                     tool.id = f"nl_{hashlib.sha256(raw.encode()).hexdigest()[:24]}"
                     tool.synthetic = True
                 tool_prefix = f"neatlogs.llm.tool_calls.{flattened_tool_index}"
-                span.set_attribute(f"{tool_prefix}.id", tool.id)
+                put(f"{tool_prefix}.id", tool.id)
                 if tool.type:
-                    span.set_attribute(f"{tool_prefix}.type", tool.type)
-                span.set_attribute(f"{tool_prefix}.name", tool.name)
-                span.set_attribute(f"{tool_prefix}.arguments", tool.arguments.value())
+                    put(f"{tool_prefix}.type", tool.type)
+                put(f"{tool_prefix}.name", tool.name)
+                put(f"{tool_prefix}.arguments", tool.arguments.value())
                 if tool.details:
-                    span.set_attribute(f"{tool_prefix}.details", tool.details)
-                span.set_attribute(f"{tool_prefix}.choice_index", choice_index)
-                span.set_attribute(f"{tool_prefix}.tool_call_index", tool_index)
+                    put(f"{tool_prefix}.details", tool.details)
+                put(f"{tool_prefix}.choice_index", choice_index)
+                put(f"{tool_prefix}.tool_call_index", tool_index)
                 if tool.synthetic:
-                    span.set_attribute(f"{tool_prefix}.id_synthetic", True)
+                    put(f"{tool_prefix}.id_synthetic", True)
                 flattened_tool_index += 1
         if self.model:
-            span.set_attribute("neatlogs.llm.model_name", self.model)
+            put("neatlogs.llm.model_name", self.model)
         if self.response_id:
-            span.set_attribute("neatlogs.llm.response_id", self.response_id)
-        self._apply_usage(span)
-        span.set_attribute("neatlogs.capture_fidelity", self.capture_fidelity)
+            put("neatlogs.llm.response_id", self.response_id)
+        self._apply_usage(SimpleNamespace(set_attribute=put))
+        put("neatlogs.capture_fidelity", self.capture_fidelity)
         if self.chunk_count:
-            span.set_attribute("neatlogs.stream.chunk_count", self.chunk_count)
+            put("neatlogs.stream.chunk_count", self.chunk_count)
             if self.chunk_count > MAX_SEMANTIC_STREAM_EVENTS:
-                span.set_attribute(
+                put(
                     "neatlogs.stream.events_dropped",
                     self.chunk_count - MAX_SEMANTIC_STREAM_EVENTS,
                 )
+        media_attributes = self._fit_media(span, essentials, media)
+        for key, value in essentials.items():
+            span.set_attribute(key, value)
+        for key, value in media_attributes:
+            span.set_attribute(key, value)
+
+    def _fit_media(
+        self,
+        span: Any,
+        essentials: dict[str, Any],
+        media: list[tuple[int, list[dict[str, Any]]]],
+    ) -> list[tuple[str, Any]]:
+        """Keep whole media records while they fit under the span's attribute limit; count the rest."""
+        limit = getattr(getattr(span, "_limits", None), "max_span_attributes", None)
+        existing = getattr(span, "attributes", None) or {}
+        room = None
+        if isinstance(limit, int):
+            reserved = sum(
+                1
+                for choice_index, _ in media
+                if f"neatlogs.llm.output_messages.{choice_index}.media_dropped_count"
+                not in essentials
+            )
+            new_keys = sum(1 for key in essentials if key not in existing)
+            room = limit - len(existing) - new_keys - reserved
+        attributes: list[tuple[str, Any]] = []
+        for choice_index, records in media:
+            prefix = f"neatlogs.llm.output_messages.{choice_index}"
+            dropped = self.choices[choice_index].media_records_dropped
+            for media_index, record in enumerate(records):
+                if room is not None and len(record) > room:
+                    dropped += len(records) - media_index
+                    room = 0
+                    break
+                if room is not None:
+                    room -= len(record)
+                attributes.extend(
+                    (f"{prefix}.media.{media_index}.{key}", item) for key, item in record.items()
+                )
+            if dropped:
+                essentials[f"{prefix}.media_dropped_count"] = dropped
+        return attributes
 
     @staticmethod
     def _add_media(choice: _Choice, records: list[dict[str, Any]]) -> None:

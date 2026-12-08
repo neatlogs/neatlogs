@@ -13,9 +13,11 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from opentelemetry.sdk._logs import LogRecordProcessor
+
+from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 
 if TYPE_CHECKING:
     from opentelemetry.sdk._logs import ReadWriteLogRecord
@@ -122,8 +124,10 @@ class NeatlogsLogFilter(LogRecordProcessor):
         self._debug_log("PASS", log_data)
         self._forward_emit(log_data)
 
-    def shutdown(self) -> None:
-        self._downstream.shutdown()
+    def shutdown(
+        self, timeout_millis: float = DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, **_kwargs: Any
+    ) -> None:
+        shutdown_with_timeout(self._downstream, timeout_millis)
 
     def force_flush(self, timeout_millis: int = 30_000) -> bool:
         return self._downstream.force_flush(timeout_millis)

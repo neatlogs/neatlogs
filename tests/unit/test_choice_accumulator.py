@@ -547,6 +547,7 @@ def test_media_dropped_at_the_attribute_limit_releases_its_staged_uploads():
     assert all(after[token] == before[token] for token in written)
     assert all(after.get(token, 0) == before[token] - 1 for token in omitted)
 
+
 def test_media_heavy_stream_keeps_content_tool_calls_and_usage(
     tracer_provider, in_memory_span_exporter
 ):

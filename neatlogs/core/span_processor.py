@@ -462,6 +462,11 @@ class NeatlogsSpanProcessor(SpanProcessor):
             # 4b. Retriever span dedup: when a neatlogs RETRIEVER ends inside an OI
             # RETRIEVER parent, schedule the OI parent for suppression.
             # Then when the OI parent ends, mark it as internal.
+            # The suppression mark is single-use whatever the parent turns out to be: a
+            # neatlogs retriever under a chain/workflow marks a parent that never matches the
+            # retriever branch below, and its id would otherwise stay in the set forever.
+            suppress_parent = span.context.span_id in self._retrievers_to_suppress
+            self._retrievers_to_suppress.discard(span.context.span_id)
             if nl_kind == "retriever":
                 is_internal = unified_attrs.get("neatlogs.internal", False)
                 # When a neatlogs (internal) RETRIEVER ends, schedule its OI parent
@@ -470,8 +475,7 @@ class NeatlogsSpanProcessor(SpanProcessor):
                 # gate below ensures only RETRIEVER parents actually get suppressed.
                 if is_internal and span.parent:
                     self._retrievers_to_suppress.add(span.parent.span_id)
-                if span.context.span_id in self._retrievers_to_suppress:
-                    self._retrievers_to_suppress.discard(span.context.span_id)
+                if suppress_parent:
                     unified_attrs["neatlogs.internal"] = True
                     # Do NOT change neatlogs.span.kind — "retriever" must be preserved
                     # so the backend stores span_type = "RETRIEVER" correctly.

@@ -14,6 +14,7 @@ Two usage patterns:
      >>> client.messages.create(...)
 """
 
+import asyncio
 import time
 from typing import Any, List, Optional
 
@@ -694,7 +695,12 @@ def _extra_message_methods(messages: Any, is_async: bool) -> None:
                 start = time.perf_counter()
                 try:
                     resp = await orig_parse(*args, **kwargs)
-                except Exception as e:
+                except asyncio.CancelledError:
+                    span.set_attribute("neatlogs.stream.cancelled", True)
+                    span.set_status(StatusCode.UNSET)
+                    span.end()
+                    raise
+                except BaseException as e:
                     _err(span, e)
                     raise
                 _finalize_response(span, resp, (time.perf_counter() - start) * 1000)
@@ -739,7 +745,12 @@ def _extra_message_methods(messages: Any, is_async: bool) -> None:
                 )
                 try:
                     resp = await orig_count(*args, **kwargs)
-                except Exception as e:
+                except asyncio.CancelledError:
+                    span.set_attribute("neatlogs.stream.cancelled", True)
+                    span.set_status(StatusCode.UNSET)
+                    span.end()
+                    raise
+                except BaseException as e:
                     _err(span, e)
                     raise
                 _finalize_count_tokens(span, resp)
@@ -837,7 +848,12 @@ def _patch_legacy_completions(completions: Any, is_async: bool) -> None:
             start = time.perf_counter()
             try:
                 resp = await orig(*args, **kwargs)
-            except Exception as e:
+            except asyncio.CancelledError:
+                span.set_attribute("neatlogs.stream.cancelled", True)
+                span.set_status(StatusCode.UNSET)
+                span.end()
+                raise
+            except BaseException as e:
                 _err(span, e)
                 raise
             _finalize(span, resp, (time.perf_counter() - start) * 1000)

@@ -237,3 +237,45 @@ async def test_retriever_callback_does_not_truncate_query_or_documents(
     assert span.attributes["neatlogs.retriever.query"] == query
     assert span.attributes["neatlogs.retriever.document_count"] == 12
     assert span.attributes["neatlogs.retriever.documents.11.content"] == retrieved[11].page_content
+
+
+@pytest.mark.asyncio
+async def test_callback_counts_thinking_reported_outside_output_tokens(
+    monkeypatch, in_memory_span_exporter
+):
+    # langchain-google-vertexai reports Gemini thinking only as a breakdown,
+    # outside output_tokens, while total_tokens includes it.
+    response = _chat_result(
+        {
+            "input_tokens": 10,
+            "output_tokens": 20,
+            "total_tokens": 330,
+            "input_token_details": {"cache_read": 0},
+            "output_token_details": {"reasoning": 300},
+        }
+    )
+    span = await _capture_callback_span(monkeypatch, in_memory_span_exporter, response)
+
+    assert span.attributes["neatlogs.llm.token_count.prompt"] == 10
+    assert span.attributes["neatlogs.llm.token_count.completion"] == 320
+    assert span.attributes["neatlogs.llm.token_count.total"] == 330
+    assert span.attributes["neatlogs.llm.token_count.reasoning"] == 300
+    assert span.attributes["neatlogs.llm.token_count.completion_includes_reasoning"] is True
+
+
+@pytest.mark.asyncio
+async def test_callback_leaves_completion_that_already_includes_reasoning(
+    monkeypatch, in_memory_span_exporter
+):
+    response = _chat_result(
+        {
+            "input_tokens": 7,
+            "output_tokens": 329,
+            "total_tokens": 336,
+            "output_token_details": {"reasoning": 325},
+        }
+    )
+    span = await _capture_callback_span(monkeypatch, in_memory_span_exporter, response)
+
+    assert span.attributes["neatlogs.llm.token_count.completion"] == 329
+    assert "neatlogs.llm.token_count.completion_includes_reasoning" not in span.attributes

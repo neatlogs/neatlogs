@@ -14,6 +14,7 @@ Two usage patterns:
      >>> client.messages.create(...)
 """
 
+import asyncio
 import time
 from typing import Any, List, Optional
 
@@ -694,6 +695,9 @@ def _extra_message_methods(messages: Any, is_async: bool) -> None:
                 start = time.perf_counter()
                 try:
                     resp = await orig_parse(*args, **kwargs)
+                except asyncio.CancelledError:
+                    _end_cancelled(span)
+                    raise
                 except Exception as e:
                     _err(span, e)
                     raise
@@ -739,6 +743,9 @@ def _extra_message_methods(messages: Any, is_async: bool) -> None:
                 )
                 try:
                     resp = await orig_count(*args, **kwargs)
+                except asyncio.CancelledError:
+                    _end_cancelled(span)
+                    raise
                 except Exception as e:
                     _err(span, e)
                     raise
@@ -837,6 +844,9 @@ def _patch_legacy_completions(completions: Any, is_async: bool) -> None:
             start = time.perf_counter()
             try:
                 resp = await orig(*args, **kwargs)
+            except asyncio.CancelledError:
+                _end_cancelled(span)
+                raise
             except Exception as e:
                 _err(span, e)
                 raise
@@ -862,6 +872,18 @@ def _patch_legacy_completions(completions: Any, is_async: bool) -> None:
 
     completions.create = patched
     completions._neatlogs_patched = True
+
+
+def _end_cancelled(span: Any) -> None:
+    """End a span whose await was cancelled.
+
+    ``asyncio.CancelledError`` derives from ``BaseException``, so an
+    ``except Exception`` guard never sees it and the span would stay open.
+    The call was stopped on purpose, so it is not an error.
+    """
+    span.set_attribute("neatlogs.stream.cancelled", True)
+    span.set_status(StatusCode.UNSET)
+    span.end()
 
 
 def _err(span: Any, e: Exception) -> None:

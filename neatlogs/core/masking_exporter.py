@@ -30,7 +30,8 @@ from opentelemetry.trace import Link, Status, StatusCode
 
 from .delivery import DeliveryDiagnostics
 from .error_sanitization import is_error_log, sanitize_error_snapshot
-from .mask import effective_mask
+from .mask import effective_mask, release_mask
+from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 
 logger = logging.getLogger(__name__)
 _MASK_POOL_SIZE = 4
@@ -347,6 +348,9 @@ class MaskingSpanExporter(SpanExporter):
                 else span
             )
             mask = effective_mask(snapshot, self._global_mask)
+            # This span's claim on a per-span mask ends here; the callable stays
+            # alive through the local ``mask`` reference until it is applied.
+            release_mask((snapshot.get("attributes") or {}).get("neatlogs.mask_id"))
             if mask is None:
                 continue
             masked_inputs.append((mask, snapshot))
@@ -496,6 +500,8 @@ class MaskingLogExporter(LogRecordExporter):
         result = force_flush(timeout_millis)
         return True if result is None else bool(result)
 
-    def shutdown(self) -> None:
+    def shutdown(
+        self, timeout_millis: float = DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, **_kwargs: Any
+    ) -> None:
         self._runner.shutdown()
-        self._inner.shutdown()
+        shutdown_with_timeout(self._inner, timeout_millis)

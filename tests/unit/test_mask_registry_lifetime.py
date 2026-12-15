@@ -38,6 +38,7 @@ def test_per_span_masks_are_released_after_export():
     provider, inner = _pipeline()
     try:
         for _ in range(50):
+            # a payload this size makes a retained closure obvious in a heap dump
             captured = "x" * 1000
             _emit(provider, register_mask(lambda snapshot, c=captured: snapshot))
     finally:

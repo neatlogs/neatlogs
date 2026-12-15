@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Sequence
+from typing import Any
 
 from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
 
@@ -21,6 +22,7 @@ except ImportError:  # OpenTelemetry 1.35-1.38 compatibility
 from .byte_limited_exporter import DEFAULT_MAX_EXPORT_BYTES
 from .capture import limit_log_capture
 from .delivery import DeliveryDiagnostics
+from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 from .upload_authority import (
     DisabledUploadAuthority,
     OverflowExportReceipt,
@@ -175,5 +177,7 @@ class ByteLimitedLogExporter(LogRecordExporter):
         result = force_flush(timeout_millis)
         return True if result is None else bool(result)
 
-    def shutdown(self) -> None:
-        self._inner.shutdown()
+    def shutdown(
+        self, timeout_millis: float = DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, **_kwargs: Any
+    ) -> None:
+        shutdown_with_timeout(self._inner, timeout_millis)

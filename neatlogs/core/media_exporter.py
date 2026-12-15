@@ -24,6 +24,7 @@ except ImportError:  # OpenTelemetry 1.35-1.38 compatibility
 
 from .delivery import DeliveryDiagnostics
 from .media import PendingMediaStore, sanitize_media_attributes, sanitize_media_payload
+from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 from .upload_authority import MediaExportReceipt, UploadAuthority, UploadError
 
 logger = logging.getLogger(__name__)
@@ -546,5 +547,7 @@ class TypedMediaLogExporter(LogRecordExporter):
         result = force_flush(timeout_millis)
         return True if result is None else bool(result)
 
-    def shutdown(self) -> None:
-        self._inner.shutdown()
+    def shutdown(
+        self, timeout_millis: float = DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, **_kwargs: Any
+    ) -> None:
+        shutdown_with_timeout(self._inner, timeout_millis)

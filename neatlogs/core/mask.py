@@ -20,16 +20,34 @@ Example::
 
 from typing import Any, Callable, Dict, Optional
 
-# Module-level registry: str(id(fn)) -> callable
-# Entries are permanent for the lifetime of the callable object; no cleanup needed.
-_MASK_REGISTRY: Dict[str, Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = {}
+# Module-level registry: str(id(fn)) -> [callable, outstanding span count].
+# A callable is registered once per span that uses it and released once that
+# span has been masked, so a mask built per call cannot accumulate forever.
+_MASK_REGISTRY: Dict[str, list] = {}
 
 
 def register_mask(fn: Callable) -> str:
     """Register a mask callable and return its lookup key."""
     key = str(id(fn))
-    _MASK_REGISTRY[key] = fn
+    entry = _MASK_REGISTRY.get(key)
+    if entry is None:
+        _MASK_REGISTRY[key] = [fn, 1]
+    else:
+        entry[1] += 1
     return key
+
+
+def release_mask(mask_id: Any) -> None:
+    """Drop one span's claim on a registered mask, freeing it at zero."""
+    if not mask_id:
+        return
+    key = str(mask_id)
+    entry = _MASK_REGISTRY.get(key)
+    if entry is None:
+        return
+    entry[1] -= 1
+    if entry[1] <= 0:
+        _MASK_REGISTRY.pop(key, None)
 
 
 def apply_mask(
@@ -46,7 +64,8 @@ def apply_mask(
     mask_fn: Optional[Callable] = None
 
     if mask_id:
-        mask_fn = _MASK_REGISTRY.get(str(mask_id))
+        entry = _MASK_REGISTRY.get(str(mask_id))
+        mask_fn = entry[0] if entry is not None else None
 
     if mask_fn is None:
         mask_fn = global_mask
@@ -62,7 +81,7 @@ def effective_mask(span_data: Dict[str, Any], global_mask: Optional[Callable]):
     """Return the per-span mask when registered, otherwise the global mask."""
     mask_id = (span_data.get("attributes") or {}).get("neatlogs.mask_id")
     if mask_id:
-        mask_fn = _MASK_REGISTRY.get(str(mask_id))
-        if mask_fn is not None:
-            return mask_fn
+        entry = _MASK_REGISTRY.get(str(mask_id))
+        if entry is not None:
+            return entry[0]
     return global_mask

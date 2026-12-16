@@ -10,6 +10,7 @@ Works with LangChain, LangGraph, and any framework using LangChain callbacks
 (e.g., Deep Agents).
 """
 
+import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, Optional
@@ -223,6 +224,8 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         # Auto-root spans keyed by the run_id of the child that triggered them.
         self._auto_roots: Dict[UUID, Any] = {}
         self._workflow_name = workflow_name
+        self._lost_config_forwarder = _LostConfigForwarder(self)
+        _register_lost_config_hook()
 
     @contextmanager
     def trace_context(self) -> Iterator[None]:
@@ -617,10 +620,16 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         span_ctx = _span_in_ctx(span, ctx)
         self._contexts[run_id] = span_ctx
         self._active_chains.set((*self._active_chains.get(), run_id))
+        _active_forwarder.set(self._lost_config_forwarder)
 
     def _detach_ctx(self, run_id: UUID) -> None:
         """Remove task-local ancestry without resetting cross-context tokens."""
         self._active_chains.set(tuple(run for run in self._active_chains.get() if run != run_id))
+        if not self._active_chains.get() and _active_forwarder.get() is self._lost_config_forwarder:
+            _active_forwarder.set(None)
+
+    def _has_live_chain(self) -> bool:
+        return any(run_id in self._contexts for run_id in self._active_chains.get())
 
     async def on_chain_end(
         self,
@@ -847,3 +856,67 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         span.record_exception(error)
         span.end()
         self._end_auto_root(run_id)
+
+
+
+# A LangChain call made inside a traced run can arrive without the run's
+# config, for example a model call inside an async node on Python < 3.11, where
+# LangChain cannot pass the config into the node. LangChain adds the forwarder
+# held here to every call it configures, and the forwarder passes such a call to
+# the handler of the run it is inside. Calls the handler already receives, and
+# calls outside any live run, are left alone.
+_active_forwarder: ContextVar[Optional["_LostConfigForwarder"]] = ContextVar(
+    "neatlogs_langchain_lost_config_forwarder", default=None
+)
+_lost_config_hook_registered = False
+
+
+def _register_lost_config_hook() -> None:
+    global _lost_config_hook_registered
+    if _lost_config_hook_registered:
+        return
+    try:
+        from langchain_core.tracers.context import register_configure_hook
+    except Exception:
+        return
+    register_configure_hook(_active_forwarder, inheritable=True)
+    _lost_config_hook_registered = True
+
+
+class _LostConfigForwarder(AsyncCallbackHandler, BaseCallbackHandler):
+    run_inline = True
+
+    def __init__(self, handler: "NeatlogsCallbackHandler"):
+        super().__init__()
+        self._handler = handler
+        self._forwarded: set = set()
+
+    def _claim(self, run_id: Any) -> bool:
+        if run_id is None or run_id in self._handler._spans or not self._handler._has_live_chain():
+            return False
+        self._forwarded.add(run_id)
+        return True
+
+
+def _forward(name: str):
+    starts = name.endswith("_start")
+    finishes = name.endswith("_end") or name.endswith("_error")
+
+    async def forward(self: _LostConfigForwarder, *args: Any, **kwargs: Any) -> Any:
+        run_id = kwargs.get("run_id")
+        if starts:
+            if not self._claim(run_id):
+                return None
+        elif run_id not in self._forwarded:
+            return None
+        elif finishes:
+            self._forwarded.discard(run_id)
+        result = getattr(self._handler, name)(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    forward.__name__ = name
+    return forward
+
+
+for _event in [name for name, value in vars(NeatlogsCallbackHandler).items() if name.startswith("on_") and callable(value)]:
+    setattr(_LostConfigForwarder, _event, _forward(_event))

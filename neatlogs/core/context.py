@@ -10,7 +10,13 @@ from typing import Any, Callable, Dict, Optional, Union
 from opentelemetry import trace as otel_trace
 
 from ..errors import NeatlogsConfigurationError
-from .code_location import capture_enabled, code_file_path, register_user_source
+from .code_location import (
+    FILE_PATH,
+    FILE_REVISION,
+    capture_enabled,
+    register_user_source,
+    source_file_attributes,
+)
 
 
 def _with_code_location(create_context):
@@ -23,7 +29,7 @@ def _with_code_location(create_context):
             code = caller.f_code
             register_user_source(code.co_filename)
             attributes = {
-                "code.file.path": code_file_path(code.co_filename),
+                **source_file_attributes(code.co_filename),
                 "code.line.number": caller.f_lineno,
                 "code.function.name": getattr(code, "co_qualname", code.co_name),
                 "code.namespace": caller.f_globals.get("__name__"),
@@ -32,6 +38,8 @@ def _with_code_location(create_context):
             # A host audit hook can deny frame inspection. Source capture is optional.
             attributes = {}
 
+        if FILE_PATH in kwargs or f"neatlogs.{FILE_PATH}" in kwargs:
+            attributes.pop(FILE_REVISION, None)
         for key, value in attributes.items():
             if value is not None and f"neatlogs.{key}" not in kwargs:
                 kwargs.setdefault(key, value)

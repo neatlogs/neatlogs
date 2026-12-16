@@ -22,6 +22,7 @@ except ImportError:  # OpenTelemetry 1.35-1.38 compatibility
         LogExportResult as LogRecordExportResult,
     )
 
+from .code_location import without_absolute_paths
 from .delivery import DeliveryDiagnostics
 from .media import PendingMediaStore, sanitize_media_attributes, sanitize_media_payload
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
@@ -463,8 +464,10 @@ class TypedMediaSpanExporter(SpanExporter):
                     context=span.context,
                     parent=span.parent,
                     resource=self._commit_identity.apply(span.resource),
-                    attributes=without_repository_credentials(
-                        _replace_attributes(attributes, replacements, failures)
+                    attributes=without_absolute_paths(
+                        without_repository_credentials(
+                            _replace_attributes(attributes, replacements, failures)
+                        )
                     ),
                     events=[
                         Event(
@@ -541,7 +544,9 @@ class TypedMediaLogExporter(LogRecordExporter):
             clone = copy.copy(item)
             clone_record = copy.copy(record)
             clone_record.body = _replace(body, replacements, failures)
-            clone_record.attributes = _replace_attributes(attributes, replacements, failures)
+            clone_record.attributes = without_absolute_paths(
+                _replace_attributes(attributes, replacements, failures)
+            )
             object.__setattr__(clone, "log_record", clone_record)
             prepared.append(clone)
         result = self._inner.export(prepared)

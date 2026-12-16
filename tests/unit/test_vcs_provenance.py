@@ -508,7 +508,7 @@ def test_auto_captured_span_records_the_application_call_site(auto_spans):
     expected_line = inspect.currentframe().f_lineno + 1
     _instrumented_call(tracer)
     (span,) = exporter.get_finished_spans()
-    assert span.attributes["code.file.path"] == code_location.code_file_path(__file__)
+    assert span.attributes["code.file.path"] == "tests/unit/test_vcs_provenance.py"
     assert span.attributes["code.line.number"] == expected_line
     assert span.attributes["code.function.name"].endswith(
         "test_auto_captured_span_records_the_application_call_site"
@@ -564,12 +564,12 @@ def test_app_installed_in_site_packages_is_found_once_registered(auto_spans):
 
     handle(_instrumented_call, tracer)
     first = exporter.get_finished_spans()[-1]
-    assert first.attributes["code.file.path"] == code_location.code_file_path(__file__)
+    assert first.attributes["code.file.path"] == "tests/unit/test_vcs_provenance.py"
 
     code_location.register_user_source(app_file)
     handle(_instrumented_call, tracer)
     second = exporter.get_finished_spans()[-1]
-    assert second.attributes["code.file.path"] == code_location.code_file_path(app_file)
+    assert second.attributes["code.file.path"] == "my_agent_app/handlers.py"
     assert second.attributes["code.line.number"] == 2
 
 
@@ -580,3 +580,92 @@ def test_neatlogs_and_opentelemetry_are_never_registered_as_application_code(mon
 
     code_location.register_user_source(opentelemetry.trace.__file__)
     assert code_location._user_prefixes == ()
+
+
+# ---------------------------------------------------------------------------
+# File paths
+# ---------------------------------------------------------------------------
+
+
+def _location(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    attrs = code_location.source_file_attributes(str(path))
+    return attrs[code_location.FILE_PATH], attrs.get(code_location.FILE_REVISION)
+
+
+def test_a_path_in_a_repository_names_the_commit_that_tracks_it(clean_env):
+    _fake_repo(clean_env, tracked=("social/dm_router.py",))
+    assert _location(clean_env / "social" / "dm_router.py") == ("social/dm_router.py", SHA)
+    assert _location(clean_env / "build" / "dm_router.py") == ("build/dm_router.py", None)
+
+
+def test_a_path_without_a_repository_starts_at_the_application_folder(clean_env, monkeypatch):
+    app = clean_env / "srv" / "app"
+    (app / "services" / "dm").mkdir(parents=True)
+    (app / "requirements.txt").touch()
+    (app / "services" / "dm" / "pyproject.toml").touch()
+    assert _location(app / "services" / "dm" / "router.py") == ("services/dm/router.py", None)
+
+    # No project file: the import root, else the file name alone.
+    plain = clean_env / "srv" / "plain"
+    monkeypatch.syspath_prepend(str(plain))
+    assert _location(plain / "social" / "router.py") == ("social/router.py", None)
+    assert _location(clean_env / "srv" / "other" / "router.py") == ("router.py", None)
+
+
+def test_a_path_does_not_start_at_the_home_folder(clean_env, monkeypatch):
+    monkeypatch.setenv("HOME", str(clean_env))
+    (clean_env / "requirements.txt").touch()
+    assert _location(clean_env / "clients" / "acme" / "agent.py") == ("agent.py", None)
+
+
+def test_an_installed_application_starts_at_site_packages():
+    installed = os.path.join(sysconfig.get_paths()["purelib"], "my_app", "handlers.py")
+    assert code_location.source_file_attributes(installed) == {
+        code_location.FILE_PATH: "my_app/handlers.py"
+    }
+
+
+def test_turning_detection_off_leaves_the_path_unconfirmed(clean_env, monkeypatch):
+    monkeypatch.setenv("NEATLOGS_VCS_DETECT", "false")
+    _fake_repo(clean_env)
+    assert _location(clean_env / "agent.py") == ("agent.py", None)
+
+
+@pytest.mark.parametrize(
+    "value", ["/srv/secret/agent.py", "../agent.py", "C:\\srv\\agent.py", "~/a.py"]
+)
+def test_the_exporter_never_sends_an_absolute_path(value):
+    attributes = {key: value for key in ("code.file.path", "code.filepath", "code.namespace")}
+    span = _export(Resource({}), {**attributes, "step": 1})
+    expected = (
+        {"code.file.path": "agent.py", "code.filepath": "agent.py"} if value[0] == "/" else {}
+    )
+    assert dict(span.attributes) == {**expected, "step": 1}
+
+
+def test_an_explicit_path_is_not_confirmed_by_the_calling_file(tracer_provider):
+    from neatlogs._wrap_utils import set_neatlogs_provider
+
+    exporter = InMemorySpanExporter()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    set_neatlogs_provider(tracer_provider)
+
+    with neatlogs.trace("inline", kind="WORKFLOW", **{"code.file.path": "handlers/dm.py"}):
+        pass
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["code.file.path"] == "handlers/dm.py"
+    assert code_location.FILE_REVISION not in span.attributes
+
+
+def test_log_records_never_carry_an_absolute_path():
+    from types import SimpleNamespace
+
+    from neatlogs.core.media_exporter import TypedMediaLogExporter
+
+    sent = []
+    inner = SimpleNamespace(export=sent.extend)
+    record = SimpleNamespace(body="hi", attributes={"code.filepath": "/srv/secret/agent.py"})
+    TypedMediaLogExporter(inner, None, None).export([SimpleNamespace(log_record=record)])
+    assert sent[0].log_record.attributes == {"code.filepath": "agent.py"}

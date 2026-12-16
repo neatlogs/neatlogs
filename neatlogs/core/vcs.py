@@ -335,6 +335,7 @@ def _is_tracked(git_dir: str, path: str) -> bool:
 class Checkout(NamedTuple):
     root: str
     attributes: Dict[str, Any]
+    source_path: str
     tracks_source: bool
 
 
@@ -358,10 +359,12 @@ def read_checkout(source_file: Optional[str]) -> Optional[Checkout]:
             sha = valid_sha(head)
         if not sha:
             return None
+        source_path = os.path.relpath(path, root).replace(os.sep, "/")
         return Checkout(
             root,
             _attributes(sha, "git", branch=branch, repository=_origin_url(common_dir)),
-            _is_tracked(git_dir, os.path.relpath(path, root).replace(os.sep, "/")),
+            source_path,
+            _is_tracked(git_dir, source_path),
         )
     except Exception:
         return None
@@ -378,7 +381,7 @@ def _attributes(
     return attrs
 
 
-def _auto_detect_enabled(env: Mapping[str, str]) -> bool:
+def auto_detect_enabled(env: Mapping[str, str]) -> bool:
     return (env.get("NEATLOGS_VCS_DETECT") or "").strip().lower() not in ("0", "false", "no")
 
 
@@ -399,7 +402,7 @@ class CommitIdentity:
         self._changed = False
         self._resources: Dict[int, Tuple[Any, Any]] = {}
         try:
-            if _auto_detect_enabled(env):
+            if auto_detect_enabled(env):
                 self._checkout = read_checkout(source_file)
                 self._platform = _from_platform(env)
         except Exception:

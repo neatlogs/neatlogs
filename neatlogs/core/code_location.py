@@ -6,23 +6,23 @@ import sys
 import sysconfig
 import threading
 from functools import lru_cache
-from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
+from .vcs import REVISION, auto_detect_enabled, read_checkout
+
+FILE_PATH = "code.file.path"
+# The commit in which git tracks the file at that path. Absent when not known.
+FILE_REVISION = "neatlogs.code.file.revision"
+
+_PATH_KEYS = (FILE_PATH, "neatlogs.code.file.path", "code.filepath")
+_NAMESPACE_KEYS = ("code.namespace", "neatlogs.code.namespace")
+_PROJECT_FILES = ("pyproject.toml", "setup.py", "requirements.txt", "Pipfile")
 _MAX_FRAMES = 256
 _MAX_USER_PREFIXES = 64
 
 _lock = threading.Lock()
 _user_prefixes: Tuple[str, ...] = ()
 _configured_packages_loaded = False
-
-
-def code_file_path(filename: str) -> str:
-    """Omit the home-directory prefix from user source paths."""
-    try:
-        return Path(filename).relative_to(Path.home()).as_posix()
-    except (RuntimeError, ValueError):
-        return filename
 
 
 def capture_enabled() -> bool:
@@ -77,6 +77,74 @@ def _is_library_file(filename: str) -> bool:
         return True
     path = os.path.normcase(filename)
     return path.startswith(_sdk_prefixes()) or path.startswith(_install_prefixes())
+
+
+def _inside(path: str, folder: str) -> Optional[str]:
+    prefix = _with_sep(folder)
+    if not os.path.normcase(path).startswith(prefix):
+        return None
+    return path[len(prefix) :].replace(os.sep, "/")
+
+
+def _project_folder(path: str) -> Optional[str]:
+    """The outermost folder with a project file, below the home and root folders."""
+    home = os.path.normcase(os.path.expanduser("~"))
+    found = None
+    folder = os.path.dirname(path)
+    while folder != os.path.dirname(folder) and os.path.normcase(folder) != home:
+        if any(os.path.isfile(os.path.join(folder, name)) for name in _PROJECT_FILES):
+            found = folder
+        folder = os.path.dirname(folder)
+    return found
+
+
+def _import_root(path: str) -> Optional[str]:
+    roots = [os.path.abspath(entry) for entry in sys.path if isinstance(entry, str)]
+    roots = [r for r in roots if r != os.path.dirname(r) and _inside(path, r) is not None]
+    return max(roots, key=len, default=None)
+
+
+@lru_cache(maxsize=8192)
+def source_file_attributes(filename: str) -> Mapping[str, str]:
+    """Where an application file is in its repository, never its absolute path.
+
+    Without a repository the path starts at the application's own folder, and
+    nothing confirms it.
+    """
+    path = os.path.abspath(filename)
+    for prefix in _install_prefixes():
+        installed = _inside(path, prefix)
+        if installed is not None:
+            return {FILE_PATH: installed}
+    checkout = read_checkout(path) if auto_detect_enabled(os.environ) else None
+    if checkout:
+        attrs = {FILE_PATH: checkout.source_path}
+        if checkout.tracks_source:
+            attrs[FILE_REVISION] = checkout.attributes[REVISION]
+        return attrs
+    folder = _project_folder(path) or _import_root(path) or os.path.dirname(path)
+    return {FILE_PATH: _inside(path, folder) or os.path.basename(path)}
+
+
+def _is_absolute(value: str) -> bool:
+    return value.startswith(("/", "\\", "~", "file:")) or value[1:2] == ":"
+
+
+def without_absolute_paths(attributes: Dict[str, Any]) -> Dict[str, Any]:
+    """Span attributes whose source locations, whoever set them, are safe to export."""
+    unsafe = {
+        key
+        for key in _PATH_KEYS + _NAMESPACE_KEYS
+        if isinstance(attributes.get(key), str)
+        and (_is_absolute(attributes[key]) or ".." in attributes[key].replace("\\", "/").split("/"))
+    }
+    if not unsafe:
+        return attributes
+    cleaned = {key: value for key, value in attributes.items() if key not in unsafe}
+    for key in unsafe.intersection(_PATH_KEYS):
+        if os.path.isabs(attributes[key]):
+            cleaned[key] = source_file_attributes(attributes[key])[FILE_PATH]
+    return cleaned
 
 
 def _add_user_prefix(prefix: str) -> None:
@@ -165,7 +233,7 @@ def user_call_site() -> Optional[Dict[str, Any]]:
             return None
         code = frame.f_code
         attrs: Dict[str, Any] = {
-            "code.file.path": code_file_path(code.co_filename),
+            **source_file_attributes(code.co_filename),
             "code.line.number": frame.f_lineno,
             "code.function.name": getattr(code, "co_qualname", code.co_name),
         }

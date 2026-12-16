@@ -97,6 +97,17 @@ def is_http_span(span) -> bool:
         return False
 
 
+# Live trace roots by trace ID, so set_trace_input() and set_trace_output() can
+# reach the root of the current trace whichever API opened it.
+_live_roots: Dict[int, Span] = {}
+_live_roots_lock = threading.Lock()
+
+
+def live_trace_root(trace_id: int) -> Optional[Span]:
+    with _live_roots_lock:
+        return _live_roots.get(trace_id)
+
+
 class NeatlogsSpanProcessor(SpanProcessor):
     def __init__(
         self,
@@ -200,6 +211,9 @@ class NeatlogsSpanProcessor(SpanProcessor):
                 self._processed_log_file_handle = None
 
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
+        if span.parent is None:
+            with _live_roots_lock:
+                _live_roots[span.get_span_context().trace_id] = span
         if self._closed:
             return
         start_time = time.perf_counter()
@@ -343,6 +357,11 @@ class NeatlogsSpanProcessor(SpanProcessor):
             self.perf_stats["on_start_time"] += time.perf_counter() - start_time
 
     def on_end(self, span: ReadableSpan) -> None:
+        if span.parent is None:
+            with _live_roots_lock:
+                root = _live_roots.get(span.context.trace_id)
+                if root is not None and root.get_span_context().span_id == span.context.span_id:
+                    _live_roots.pop(span.context.trace_id, None)
         with self._active_spans_lock:
             self._active_spans.pop(span.context.span_id, None)
             if span.parent is None and not any(

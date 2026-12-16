@@ -32,6 +32,7 @@ from .core.backtracking import checkpoint, report_diagnostic
 from .core.context import trace
 from .core.crewai_task_registry import register_crewai_task
 from .core.identity import identify
+from .core.trace_io import set_trace_input, set_trace_output
 from .core.llm_binder import bind_templates
 from .core.log import log
 from .core.masking_exporter import MaskContext
@@ -351,6 +352,8 @@ __all__ = [
     "span",
     "trace",
     "identify",
+    "set_trace_input",
+    "set_trace_output",
     "inject_trace_context",
     "extract_trace_context",
     "log",

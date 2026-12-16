@@ -18,9 +18,12 @@ from opentelemetry.trace import SpanKind
 
 from .attribute_processor import UnifiedAttributeProcessor
 from .backtracking import StepSequenceTracker, apply_provenance_attributes
+from .code_location import user_call_site
 from .error_sanitization import sanitize_error_snapshot
 from .logger import get_logger
 from .span_kind import SEMANTIC_SPAN_KINDS, resolve_explicit_span_kind
+from .vcs import DIRTY, REVISION
+from .vcs import dirty as vcs_dirty
 
 logger = get_logger()
 
@@ -97,6 +100,38 @@ def is_http_span(span) -> bool:
         return False
 
 
+# Spans from these scopes record their own location (definition or call site).
+_SELF_LOCATED_SCOPES = ("neatlogs.decorators", "neatlogs.core.context")
+_CODE_LOCATION_KEYS = ("code.file.path", "neatlogs.code.file.path", "code.filepath")
+
+
+def _apply_call_site(span: Span) -> None:
+    """Record where application code started an auto-captured span."""
+    try:
+        scope = getattr(getattr(span, "instrumentation_scope", None), "name", "") or ""
+        if scope.startswith(_SELF_LOCATED_SCOPES):
+            return
+        attrs = span.attributes or {}
+        if any(key in attrs for key in _CODE_LOCATION_KEYS):
+            return
+        site = user_call_site()
+        if site:
+            span.set_attributes(site)
+    except Exception:
+        pass
+
+
+def _apply_vcs_dirty(span: Span) -> None:
+    try:
+        resource = getattr(span, "resource", None)
+        sha = resource.attributes.get(REVISION) if resource is not None else None
+        value = vcs_dirty(sha)
+        if value is not None:
+            span.set_attribute(DIRTY, value)
+    except Exception:
+        pass
+
+
 class NeatlogsSpanProcessor(SpanProcessor):
     def __init__(
         self,
@@ -113,6 +148,9 @@ class NeatlogsSpanProcessor(SpanProcessor):
         self.own_all_spans = own_all_spans
         self.environment = environment
         self.release = release
+        self._capture_code_location = os.getenv(
+            "NEATLOGS_CAPTURE_CODE_LOCATION", ""
+        ).strip().lower() not in ("0", "false", "no")
         self._trace_step_seq = StepSequenceTracker()
 
         self._init_processor()
@@ -239,6 +277,8 @@ class NeatlogsSpanProcessor(SpanProcessor):
                         release=self.release,
                         is_root=span.parent is None,
                     )
+                    if span.parent is None:
+                        _apply_vcs_dirty(span)
                     self._active_spans[span.context.span_id] = span
                     self._owned_span_ids.add(span.context.span_id)
                     marker = _verification_marker_from_env()
@@ -253,6 +293,8 @@ class NeatlogsSpanProcessor(SpanProcessor):
                 self._mark_interrupted(span, closing_reason)
                 span.end()
                 return
+            if owned and not is_completion_marker and self._capture_code_location:
+                _apply_call_site(span)
 
             # Stamp request-scoped identity (neatlogs.identify()) onto EVERY root
             # span as a fallback. trace()/@span set it explicitly after creation

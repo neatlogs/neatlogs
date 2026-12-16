@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, Optional, Union
 from opentelemetry import trace as otel_trace
 
 from ..errors import NeatlogsConfigurationError
-from .code_location import code_file_path
+from .code_location import code_file_path, register_user_source
 
 
 def _with_code_location(create_context):
@@ -19,6 +19,7 @@ def _with_code_location(create_context):
         try:
             caller = sys._getframe(1)
             code = caller.f_code
+            register_user_source(code.co_filename)
             attributes = {
                 "code.file.path": code_file_path(code.co_filename),
                 "code.line.number": caller.f_lineno,

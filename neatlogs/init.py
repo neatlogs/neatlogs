@@ -524,6 +524,9 @@ def init(
         )
     if pii_span_types is not None:
         resource_attrs["neatlogs.pii.span_types"] = ",".join(pii_span_types)
+    from .core.vcs import detect as detect_vcs
+
+    resource_attrs.update(detect_vcs(release_resolved))
     resource = Resource.create(resource_attrs)
 
     global _session_config

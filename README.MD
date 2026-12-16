@@ -349,6 +349,26 @@ NEATLOGS_ENDPOINT=https://ingest.neatlogs.com   # optional — this is the defau
 
 Get your API key from the [NeatLogs dashboard](https://app.neatlogs.com). Full `init()` options: [reference](https://docs.neatlogs.com/reference/init-reference).
 
+### Commit and source location
+
+Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
+`vcs.ref.head.name`, `vcs.repository.url.full`) so it can be matched to your code. The SDK
+takes the first of: `init(release=...)` / `NEATLOGS_RELEASE` when it is a full commit SHA,
+`OTEL_RESOURCE_ATTRIBUTES`, your host's or CI's commit variable (Vercel, Render, Railway,
+Heroku, GitHub Actions, GitLab CI, AWS CodeBuild and others), then the `.git` folder above
+the working directory. Credentials in repository URLs are never sent. Most container images
+ship without `.git`, so pass the commit at build time:
+
+```dockerfile
+ARG GIT_SHA
+ENV NEATLOGS_RELEASE=$GIT_SHA   # docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .
+```
+
+Spans also record the file and line of your code that started them, including spans the SDK
+captures automatically. If your application is installed into `site-packages`, name its
+packages with `NEATLOGS_SOURCE_PACKAGES=my_app,my_lib`. Turn these off with
+`NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
+
 ### Doctor diagnostics
 
 Validate the SDK's final normalized and masked telemetry envelope without sending data:

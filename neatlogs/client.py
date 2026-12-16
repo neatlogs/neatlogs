@@ -148,6 +148,11 @@ class Client:
         }
         if tags:
             resource_attrs["neatlogs.tags"] = ",".join(tags)
+        from .core.backtracking import resolve_provenance
+        from .core.vcs import detect as detect_vcs
+
+        resolved_env, resolved_rel = resolve_provenance(environment, release)
+        resource_attrs.update(detect_vcs(resolved_rel))
         resource = Resource.create(resource_attrs)
 
         self.tracer_provider = tracer_provider or TracerProvider(
@@ -163,9 +168,6 @@ class Client:
 
         ensure_provider_preprocessor(self.tracer_provider)
 
-        from .core.backtracking import resolve_provenance
-
-        resolved_env, resolved_rel = resolve_provenance(environment, release)
         self._span_processor = NeatlogsSpanProcessor(
             mask=mask,
             emit_completion_markers=False,

@@ -548,13 +548,19 @@ def _bootstrap_from_env(api_key: str) -> None:
 
     workflow_name = _wrapper_config.get("workflow_name") or "neatlogs-app"
 
+    from .core.backtracking import resolve_provenance
+    from .core.vcs import detect as detect_vcs
+    from .version import __version__
+
     resource_attrs: Dict[str, Any] = {
         SERVICE_NAME: workflow_name,
+        "neatlogs.sdk.version": __version__,
         "neatlogs.workflow_name": workflow_name,
     }
     session_id = _wrapper_config.get("session_id")
     if session_id:
         resource_attrs["session.id"] = session_id
+    resource_attrs.update(detect_vcs(resolve_provenance()[1]))
 
     resource = Resource.create(resource_attrs)
     provider = TracerProvider(

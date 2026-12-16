@@ -370,8 +370,8 @@ ENV NEATLOGS_RELEASE=$GIT_SHA   # docker build --build-arg GIT_SHA=$(git rev-par
 
 Spans also record the file and line of your code that started them, including spans the SDK
 captures automatically. The path is never absolute: it starts at your repository, or at your
-application's folder when there is no `.git`. `neatlogs.code.file.revision` names the commit in
-which git tracks the file, when that is known. If your application is installed into `site-packages`, name its
+application's folder when there is no `.git`. `neatlogs.code.file.revision` is the trace's
+commit when git confirms that it holds the file; without a `git` binary nothing is confirmed. If your application is installed into `site-packages`, name its
 packages with `NEATLOGS_SOURCE_PACKAGES=my_app,my_lib`. Turn these off with
 `NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
 

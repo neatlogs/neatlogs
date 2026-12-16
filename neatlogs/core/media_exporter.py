@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
@@ -22,12 +23,12 @@ except ImportError:  # OpenTelemetry 1.35-1.38 compatibility
         LogExportResult as LogRecordExportResult,
     )
 
-from .code_location import without_absolute_paths
+from .code_location import FILE_REVISION, confirm_source_files, without_absolute_paths
 from .delivery import DeliveryDiagnostics
 from .media import PendingMediaStore, sanitize_media_attributes, sanitize_media_payload
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 from .upload_authority import MediaExportReceipt, UploadAuthority, UploadError
-from .vcs import CommitIdentity, without_repository_credentials
+from .vcs import REVISION, CommitIdentity, without_repository_credentials
 
 logger = logging.getLogger(__name__)
 _MAX_MEDIA_REWRITE_DEPTH = 64
@@ -406,6 +407,16 @@ class _MediaResolver:
         return replacements, failures
 
 
+def _safe_resource(resource: Resource) -> Resource:
+    attributes = without_absolute_paths(dict(resource.attributes))
+    attributes.pop(FILE_REVISION, None)  # only means something next to a span's path
+    if len(attributes) == len(resource.attributes) and all(
+        resource.attributes[key] == value for key, value in attributes.items()
+    ):
+        return resource
+    return Resource(attributes, resource.schema_url)
+
+
 class TypedMediaSpanExporter(SpanExporter):
     """Sanitize and resolve media only after the outer mask has run."""
 
@@ -456,19 +467,24 @@ class TypedMediaSpanExporter(SpanExporter):
         replacements, failures = (
             self._resolver.resolve(candidates) if self._resolver is not None else ({}, {})
         )
+        final = []
+        for span, attributes, _ in sanitized:
+            resource = _safe_resource(self._commit_identity.apply(span.resource))
+            attributes = _replace_attributes(attributes, replacements, failures)
+            attributes = without_absolute_paths(without_repository_credentials(attributes))
+            final.append((attributes, resource))
+        confirm_source_files(
+            (attributes, resource.attributes.get(REVISION)) for attributes, resource in final
+        )
         prepared: list[ReadableSpan] = []
-        for span, attributes, events in sanitized:
+        for (span, _, events), (attributes, resource) in zip(sanitized, final):
             prepared.append(
                 ReadableSpan(
                     name=span.name,
                     context=span.context,
                     parent=span.parent,
-                    resource=self._commit_identity.apply(span.resource),
-                    attributes=without_absolute_paths(
-                        without_repository_credentials(
-                            _replace_attributes(attributes, replacements, failures)
-                        )
-                    ),
+                    resource=resource,
+                    attributes=attributes,
                     events=[
                         Event(
                             event.name,

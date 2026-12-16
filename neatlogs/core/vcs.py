@@ -20,7 +20,18 @@ import re
 import shutil
 import subprocess
 import threading
-from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from urllib.parse import urlsplit
 
 REVISION = "vcs.ref.head.revision"
@@ -33,7 +44,7 @@ _DEPRECATED_REVISION = "vcs.repository.ref.revision"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(?!//)(\S+)$")
 _MAX_FILE_BYTES = 1 << 20
-_DIRTY_TIMEOUT_S = 2.0
+_GIT_TIMEOUT_S = 2.0
 _MAX_RESOURCES = 64
 
 
@@ -497,23 +508,38 @@ def _git_env() -> Dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
     return env
 
 
-def _has_uncommitted_changes(root: str, sha: str) -> bool:
+def _run_git(root: str, *args: str) -> str:
+    """Output of a git command; empty when git is missing, slow or refuses."""
     git = shutil.which("git")
     if not git:
-        return False
-    completed = subprocess.run(
-        [git, "-C", root, "status", "--porcelain=v2", "--branch", "--untracked-files=no"],
-        capture_output=True,
-        env=_git_env(),
-        timeout=_DIRTY_TIMEOUT_S,
-        check=False,
-    )
-    lines = completed.stdout.decode("utf-8", "replace").splitlines()
-    return (
-        completed.returncode == 0
-        and f"# branch.oid {sha}" in lines
-        and any(line and not line.startswith("#") for line in lines)
+        return ""
+    try:
+        completed = subprocess.run(
+            [git, "-C", root, *args],
+            capture_output=True,
+            env=_git_env(),
+            timeout=_GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return completed.stdout.decode("utf-8", "replace") if completed.returncode == 0 else ""
+
+
+def files_in_commit(root: str, sha: str, paths: Iterable[str]) -> Set[str]:
+    """Which of ``paths`` the commit itself holds; the index may list others."""
+    listed = _run_git(root, "ls-tree", "--full-tree", "--name-only", "-z", sha, "--", *paths)
+    return set(listed.split("\0")).intersection(paths)
+
+
+def _has_uncommitted_changes(root: str, sha: str) -> bool:
+    lines = _run_git(
+        root, "status", "--porcelain=v2", "--branch", "--untracked-files=no"
+    ).splitlines()
+    return f"# branch.oid {sha}" in lines and any(
+        line and not line.startswith("#") for line in lines
     )

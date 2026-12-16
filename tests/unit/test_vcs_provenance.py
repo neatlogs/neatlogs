@@ -669,3 +669,59 @@ def test_log_records_never_carry_an_absolute_path():
     record = SimpleNamespace(body="hi", attributes={"code.filepath": "/srv/secret/agent.py"})
     TypedMediaLogExporter(inner, None, None).export([SimpleNamespace(log_record=record)])
     assert sent[0].log_record.attributes == {"code.filepath": "agent.py"}
+
+
+@pytest.fixture
+def committed_repo(tmp_path, monkeypatch):
+    """A real repository with one committed file and one that is only staged."""
+    if shutil.which("git") is None:
+        pytest.skip("git binary not installed")
+    monkeypatch.setattr(code_location, "_committed", {})
+
+    def git(*args):
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        completed = subprocess.run(
+            ["git", *identity, *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        )
+        return completed.stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    (tmp_path / "agent.py").write_text("")
+    git("add", "agent.py")
+    git("commit", "-q", "-m", "init")
+    (tmp_path / "staged.py").write_text("")
+    git("add", "staged.py")
+    return tmp_path, git("rev-parse", "HEAD")
+
+
+def _exported_location(path, release):
+    span = _export(
+        Resource({}),
+        dict(code_location.source_file_attributes(str(path))),
+        identity=vcs.CommitIdentity(release, env={}),
+    )
+    return span.attributes["code.file.path"], span.attributes.get(code_location.FILE_REVISION)
+
+
+def test_only_a_file_in_the_exported_commit_is_confirmed(committed_repo):
+    root, commit = committed_repo
+    assert _exported_location(root / "agent.py", commit) == ("agent.py", commit)
+    # In the index, but not in the commit the trace reports.
+    assert vcs.read_checkout(str(root / "staged.py")).tracks_source
+    assert _exported_location(root / "staged.py", commit) == ("staged.py", None)
+    # In a commit, but not the one the trace reports.
+    assert _exported_location(root / "agent.py", OTHER_SHA) == ("agent.py", None)
+
+
+def test_a_file_is_not_confirmed_without_a_git_binary(committed_repo, monkeypatch):
+    root, commit = committed_repo
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    assert _exported_location(root / "agent.py", commit) == ("agent.py", None)
+
+
+def test_resource_attributes_follow_the_path_rules_too():
+    resource = {"code.file.path": "/srv/secret/agent.py", code_location.FILE_REVISION: SHA, "n": 1}
+    assert dict(_export(Resource(resource)).resource.attributes) == {
+        "code.file.path": "agent.py",
+        "n": 1,
+    }

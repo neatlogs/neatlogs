@@ -6,21 +6,24 @@ import sys
 import sysconfig
 import threading
 from functools import lru_cache
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Set, Tuple
 
-from .vcs import REVISION, auto_detect_enabled, read_checkout
+from .vcs import REVISION, auto_detect_enabled, files_in_commit, read_checkout
 
 FILE_PATH = "code.file.path"
-# The commit in which git tracks the file at that path. Absent when not known.
+# The commit that holds the file at that path. Absent when not known.
 FILE_REVISION = "neatlogs.code.file.revision"
 
 _PATH_KEYS = (FILE_PATH, "neatlogs.code.file.path", "code.filepath")
 _NAMESPACE_KEYS = ("code.namespace", "neatlogs.code.namespace")
 _PROJECT_FILES = ("pyproject.toml", "setup.py", "requirements.txt", "Pipfile")
 _MAX_FRAMES = 256
+_MAX_SOURCE_FILES = 8192
 _MAX_USER_PREFIXES = 64
 
 _lock = threading.Lock()
+_checkouts: Dict[str, str] = {}  # commit to a folder where it is checked out
+_committed: Dict[Tuple[str, str], bool] = {}  # (commit, path)
 _user_prefixes: Tuple[str, ...] = ()
 _configured_packages_loaded = False
 
@@ -104,7 +107,7 @@ def _import_root(path: str) -> Optional[str]:
     return max(roots, key=len, default=None)
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=_MAX_SOURCE_FILES)
 def source_file_attributes(filename: str) -> Mapping[str, str]:
     """Where an application file is in its repository, never its absolute path.
 
@@ -121,6 +124,7 @@ def source_file_attributes(filename: str) -> Mapping[str, str]:
         attrs = {FILE_PATH: checkout.source_path}
         if checkout.tracks_source:
             attrs[FILE_REVISION] = checkout.attributes[REVISION]
+            _checkouts.setdefault(checkout.attributes[REVISION], checkout.root)
         return attrs
     folder = _project_folder(path) or _import_root(path) or os.path.dirname(path)
     return {FILE_PATH: _inside(path, folder) or os.path.basename(path)}
@@ -145,6 +149,33 @@ def without_absolute_paths(attributes: Dict[str, Any]) -> Dict[str, Any]:
         if os.path.isabs(attributes[key]):
             cleaned[key] = source_file_attributes(attributes[key])[FILE_PATH]
     return cleaned
+
+
+def confirm_source_files(spans: Iterable[Tuple[Dict[str, Any], Any]]) -> None:
+    """Keep a file's revision only when it is the exported commit and holds the file.
+
+    ``spans`` pairs the attributes of each span with the commit on its resource.
+    Runs git at most once per batch with new files, on the exporting thread.
+    """
+    claims = []
+    unknown: Dict[str, Set[str]] = {}
+    for attributes, commit in spans:
+        claimed = attributes.pop(FILE_REVISION, None)
+        path = attributes.get("neatlogs.code.file.path", attributes.get(FILE_PATH))
+        if claimed is None or claimed != commit or not isinstance(path, str):
+            continue
+        claims.append((attributes, commit, path))
+        if (commit, path) not in _committed:
+            unknown.setdefault(commit, set()).add(path)
+    for commit, paths in unknown.items():
+        root = _checkouts.get(commit)
+        held = files_in_commit(root, commit, paths) if root else set()
+        for path in paths:
+            if len(_committed) < _MAX_SOURCE_FILES:
+                _committed[commit, path] = path in held
+    for attributes, commit, path in claims:
+        if _committed.get((commit, path)):
+            attributes[FILE_REVISION] = commit
 
 
 def _add_user_prefix(prefix: str) -> None:

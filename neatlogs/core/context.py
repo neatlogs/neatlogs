@@ -10,12 +10,14 @@ from typing import Any, Callable, Dict, Optional, Union
 from opentelemetry import trace as otel_trace
 
 from ..errors import NeatlogsConfigurationError
-from .code_location import code_file_path, register_user_source
+from .code_location import capture_enabled, code_file_path, register_user_source
 
 
 def _with_code_location(create_context):
     @wraps(create_context)
     def wrapper(*args, **kwargs):
+        if not capture_enabled():
+            return create_context(*args, **kwargs)
         try:
             caller = sys._getframe(1)
             code = caller.f_code

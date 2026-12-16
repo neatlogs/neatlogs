@@ -149,11 +149,11 @@ class Client:
         if tags:
             resource_attrs["neatlogs.tags"] = ",".join(tags)
         from .core.backtracking import resolve_provenance
-        from .core.vcs import detect as detect_vcs
+        from .core.vcs import with_vcs
 
         resolved_env, resolved_rel = resolve_provenance(environment, release)
-        resource_attrs.update(detect_vcs(resolved_rel))
-        resource = Resource.create(resource_attrs)
+        base_resource = Resource.create(resource_attrs)
+        resource = with_vcs(base_resource, resolved_rel)
 
         self.tracer_provider = tracer_provider or TracerProvider(
             resource=resource,
@@ -162,7 +162,9 @@ class Client:
         )
         if tracer_provider is not None:
             try:
-                self.tracer_provider._resource = self.tracer_provider.resource.merge(resource)
+                self.tracer_provider._resource = with_vcs(
+                    self.tracer_provider.resource.merge(base_resource), resolved_rel
+                )
             except Exception:
                 pass
 

@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Literal, Optional, TypeVar
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import Status, StatusCode
 
+from ..core.code_location import capture_enabled
 from ._base import _capture_code_attrs, _decorate_span, _safe_json_dumps
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ def _create_mcp_tool_decorator(
         code_attrs = _capture_code_attrs(func)
 
         def _apply_code_attrs(span):
-            for k, v in code_attrs.items():
+            for k, v in code_attrs.items() if capture_enabled() else ():
                 span.set_attribute(k, v)
             if prompt_version:
                 span.set_attribute("neatlogs.prompt.version", str(prompt_version))

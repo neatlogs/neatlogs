@@ -25,6 +25,11 @@ def code_file_path(filename: str) -> str:
         return filename
 
 
+def capture_enabled() -> bool:
+    value = os.getenv("NEATLOGS_CAPTURE_CODE_LOCATION", "")
+    return value.strip().lower() not in ("0", "false", "no")
+
+
 def _with_sep(path: str) -> str:
     path = os.path.normcase(os.path.abspath(path))
     return path if path.endswith(os.sep) else path + os.sep
@@ -127,7 +132,7 @@ def _load_configured_packages() -> None:
             _add_user_prefix(os.path.normcase(os.path.abspath(spec.origin)))
 
 
-def _is_user_file(filename: str) -> bool:
+def is_application_file(filename: str) -> bool:
     if _user_prefixes and os.path.normcase(filename).startswith(_user_prefixes):
         return True
     return not _is_library_file(filename)
@@ -143,7 +148,7 @@ def user_call_site() -> Optional[Dict[str, Any]]:
     depth = 0
     while frame is not None and depth < _MAX_FRAMES:
         code = frame.f_code
-        if _is_user_file(code.co_filename):
+        if is_application_file(code.co_filename):
             attrs: Dict[str, Any] = {
                 "code.file.path": code_file_path(code.co_filename),
                 "code.line.number": frame.f_lineno,

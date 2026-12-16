@@ -1,19 +1,21 @@
 """Which commit of the application's own repository this process is running.
 
 Sources, first match wins: an explicit ``release`` that is a full commit SHA
-(``init(release=...)`` / ``NEATLOGS_RELEASE``), ``OTEL_RESOURCE_ATTRIBUTES``,
-a hosting or CI platform's commit variable (trusted only when that platform's
-own marker variable is set), then the ``.git`` directory above the working
-directory. Values go on the OTel resource under the ``vcs.*`` names.
+(``init(release=...)`` / ``NEATLOGS_RELEASE``), ``vcs.*`` attributes the
+application set itself (``OTEL_RESOURCE_ATTRIBUTES`` or its own provider), the
+checkout the code runs from, then a hosting or CI platform's commit variable
+(trusted only when that platform's own marker variable is set). Branch and
+repository are only combined with a commit they belong to.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import sysconfig
 import threading
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import urlsplit
@@ -23,6 +25,7 @@ BRANCH = "vcs.ref.head.name"
 REPOSITORY = "vcs.repository.url.full"
 DIRTY = "neatlogs.vcs.dirty"
 SOURCE = "neatlogs.vcs.source"
+_DEPRECATED_REVISION = "vcs.repository.ref.revision"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(?!//)(\S+)$")
@@ -30,7 +33,7 @@ _MAX_FILE_BYTES = 1 << 20
 _DIRTY_TIMEOUT_S = 2.0
 
 _dirty_lock = threading.Lock()
-_dirty_checks: Dict[Tuple[str, str], Optional[bool]] = {}
+_dirty_checks: Dict[str, Tuple[object, bool]] = {}
 
 
 def valid_sha(value: Any) -> Optional[str]:
@@ -84,22 +87,6 @@ def _join_url(*parts: Optional[str]) -> Optional[str]:
         return None
     joined = "/".join(p.strip().strip("/") for p in parts if p)
     return normalize_repository_url(joined if "://" in joined else "https://" + joined)
-
-
-def _github_actions(env: Mapping[str, str]) -> Tuple[Optional[str], Optional[str]]:
-    # On pull_request events GITHUB_SHA is a temporary merge commit: use the PR head.
-    if env.get("GITHUB_EVENT_NAME", "").startswith("pull_request"):
-        try:
-            path = env.get("GITHUB_EVENT_PATH") or ""
-            if path and os.path.getsize(path) <= _MAX_FILE_BYTES:
-                with open(path, encoding="utf-8") as handle:
-                    head = json.load(handle).get("pull_request", {}).get("head", {})
-                return valid_sha(head.get("sha")), _text(env.get("GITHUB_HEAD_REF"))
-        except Exception:
-            pass
-    return env.get("GITHUB_SHA"), _text(env.get("GITHUB_HEAD_REF")) or _text(
-        env.get("GITHUB_REF_NAME")
-    )
 
 
 def _vercel_repository(env: Mapping[str, str]) -> Optional[str]:
@@ -166,8 +153,9 @@ _PLATFORMS: Tuple[
     (
         "github_actions",
         "GITHUB_ACTIONS",
-        lambda env: _github_actions(env)[0],
-        lambda env: _github_actions(env)[1],
+        # On pull requests this is the merge commit, which is what CI checks out.
+        _var("GITHUB_SHA"),
+        _var("GITHUB_REF_NAME"),
         lambda env: _join_url(env.get("GITHUB_SERVER_URL"), env.get("GITHUB_REPOSITORY")),
     ),
     # CI_REPOSITORY_URL embeds the job token; CI_PROJECT_URL does not.
@@ -231,24 +219,6 @@ def _from_platform(env: Mapping[str, str]) -> Optional[Dict[str, Any]]:
             repository=repository(env) if repository else None,
         )
     return None
-
-
-def _from_otel_resource_attributes() -> Optional[Dict[str, Any]]:
-    try:
-        from opentelemetry.sdk.resources import OTELResourceDetector
-
-        attrs = OTELResourceDetector().detect().attributes
-    except Exception:
-        return None
-    sha = valid_sha(attrs.get(REVISION)) or valid_sha(attrs.get("vcs.repository.ref.revision"))
-    if not sha:
-        return None
-    return _attributes(
-        sha,
-        "otel",
-        branch=_text(attrs.get(BRANCH)),
-        repository=normalize_repository_url(attrs.get(REPOSITORY)),
-    )
 
 
 def _read_small(path: str) -> Optional[str]:
@@ -356,34 +326,82 @@ def _auto_detect_enabled(env: Mapping[str, str]) -> bool:
     return (env.get("NEATLOGS_VCS_DETECT") or "").strip().lower() not in ("0", "false", "no")
 
 
+def _checkout_start() -> str:
+    """The entry script's folder when it is the application's, else the working directory."""
+    from .code_location import is_application_file
+
+    entry = getattr(sys.modules.get("__main__"), "__file__", None)
+    if isinstance(entry, str) and entry.endswith(".py"):
+        path = os.path.abspath(entry)
+        scripts = os.path.abspath(sysconfig.get_path("scripts") or os.sep)
+        if is_application_file(path) and os.path.dirname(path) != scripts:
+            return os.path.dirname(path)
+    return os.getcwd()
+
+
+def _declared(attributes: Mapping[str, Any]) -> Dict[str, Any]:
+    # A source other than "otel" marks values an earlier setup of this SDK wrote.
+    if attributes.get(SOURCE) not in (None, "otel"):
+        return {}
+    values = {
+        REVISION: _text(attributes.get(REVISION)) or _text(attributes.get(_DEPRECATED_REVISION)),
+        BRANCH: _text(attributes.get(BRANCH)),
+        REPOSITORY: normalize_repository_url(attributes.get(REPOSITORY)),
+    }
+    return {key: value for key, value in values.items() if value}
+
+
 def detect(
     release: Optional[str] = None,
     *,
+    declared: Optional[Mapping[str, Any]] = None,
     env: Optional[Mapping[str, str]] = None,
     cwd: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resource attributes for the running commit; empty when none is found."""
+    """``vcs.*`` attributes for the running commit; empty when none is found."""
     env = os.environ if env is None else env
+    own = _declared(declared or {})
+    details = {key: own[key] for key in (BRANCH, REPOSITORY) if key in own}
     try:
-        explicit = valid_sha(release)
+        explicit, declared_sha = valid_sha(release), valid_sha(own.get(REVISION))
         auto = _auto_detect_enabled(env)
-        local = read_local_git(cwd) if auto else None
+        local = read_local_git(cwd or _checkout_start()) if auto else None
+        platform = _from_platform(env) if auto else None
         if explicit:
             found = _attributes(explicit, "release")
-        elif auto:
-            found = _from_otel_resource_attributes() or _from_platform(env) or local
+        elif declared_sha:
+            found = _attributes(declared_sha, "otel")
         else:
-            found = None
+            found = dict(local or platform or {})
         if not found:
-            return {}
-        if local and local[REVISION] == found[REVISION]:
+            return details
+        sha = found[REVISION]
+        donors = [donor for donor in (local, platform) if donor and donor[REVISION] == sha]
+        if sha.startswith((own.get(REVISION) or "").lower()):
+            donors.insert(0, details)
+        for donor in donors:
             for key in (BRANCH, REPOSITORY):
-                if key not in found and key in local:
-                    found[key] = local[key]
-            _start_dirty_check(local["_root"], found[REVISION])
+                if key in donor:
+                    found.setdefault(key, donor[key])
+        if local and local[REVISION] == sha:
+            _start_dirty_check(local["_root"], sha)
         return {key: value for key, value in found.items() if not key.startswith("_")}
     except Exception:
-        return {}
+        return details
+
+
+def with_vcs(resource: Any, release: Optional[str] = None) -> Any:
+    """``resource`` naming one commit and its own repository, without credentials."""
+    from opentelemetry.sdk.resources import Resource
+
+    attributes = dict(resource.attributes)
+    found = detect(release, declared=attributes)
+    attributes.pop(REPOSITORY, None)
+    if REVISION in found:
+        for key in (REVISION, _DEPRECATED_REVISION, BRANCH, SOURCE):
+            attributes.pop(key, None)
+    attributes.update(found)
+    return Resource(attributes, resource.schema_url)
 
 
 def _git_env() -> Dict[str, str]:
@@ -393,44 +411,47 @@ def _git_env() -> Dict[str, str]:
     return env
 
 
-def _check_dirty(root: str, sha: str) -> None:
-    result: Optional[bool] = None
-    try:
-        git = shutil.which("git")
-        if git:
-            completed = subprocess.run(
-                [git, "-C", root, "status", "--porcelain=v2", "--branch", "--untracked-files=no"],
-                capture_output=True,
-                env=_git_env(),
-                timeout=_DIRTY_TIMEOUT_S,
-                check=False,
-            )
-            if completed.returncode == 0:
-                lines = completed.stdout.decode("utf-8", "replace").splitlines()
-                if f"# branch.oid {sha}" in lines:
-                    result = any(line and not line.startswith("#") for line in lines)
-    except Exception:
-        result = None
-    with _dirty_lock:
-        _dirty_checks[(root, sha)] = result
+def _has_uncommitted_changes(root: str, sha: str) -> bool:
+    git = shutil.which("git")
+    if not git:
+        return False
+    completed = subprocess.run(
+        [git, "-C", root, "status", "--porcelain=v2", "--branch", "--untracked-files=no"],
+        capture_output=True,
+        env=_git_env(),
+        timeout=_DIRTY_TIMEOUT_S,
+        check=False,
+    )
+    lines = completed.stdout.decode("utf-8", "replace").splitlines()
+    return (
+        completed.returncode == 0
+        and f"# branch.oid {sha}" in lines
+        and any(line and not line.startswith("#") for line in lines)
+    )
 
 
 def _start_dirty_check(root: str, sha: str) -> None:
+    check = object()
     with _dirty_lock:
-        if (root, sha) in _dirty_checks:
+        _dirty_checks[sha] = (check, False)
+
+    def run() -> None:
+        try:
+            changed = _has_uncommitted_changes(root, sha)
+        except Exception:
             return
-        _dirty_checks[(root, sha)] = None
-    threading.Thread(
-        target=_check_dirty, args=(root, sha), name="neatlogs-vcs-dirty", daemon=True
-    ).start()
+        with _dirty_lock:
+            if changed and _dirty_checks.get(sha, (None, False))[0] is check:
+                _dirty_checks[sha] = (check, True)
+
+    threading.Thread(target=run, name="neatlogs-vcs-dirty", daemon=True).start()
 
 
-def dirty(sha: Optional[str]) -> Optional[bool]:
-    """Whether the work tree at ``sha`` had uncommitted changes; None if unknown."""
-    if not sha:
-        return None
+def known_dirty(sha: Optional[str]) -> bool:
+    """True once uncommitted changes were seen at startup.
+
+    False means "not known", never "clean": the check skips untracked files
+    and does not see later edits.
+    """
     with _dirty_lock:
-        for (_, checked_sha), value in _dirty_checks.items():
-            if checked_sha == sha and value is not None:
-                return value
-    return None
+        return _dirty_checks.get(sha or "", (None, False))[1]

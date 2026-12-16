@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, TypeVar, Union
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import Status, StatusCode
 
-from ..core.code_location import code_file_path, register_user_source
+from ..core.code_location import capture_enabled, code_file_path, register_user_source
 
 F = TypeVar("F", bound=Callable[..., Any])
 _MAX_SEMANTIC_STREAM_EVENTS = 128
@@ -253,6 +253,9 @@ def _decorate_span(
         code_attrs = _capture_code_attrs(func)
         merged_attrs = {**code_attrs, **(attributes or {})}
 
+        def _span_attrs() -> Dict[str, Any]:
+            return merged_attrs if capture_enabled() else (attributes or {})
+
         def _initialize_auto_root(root: Any) -> None:
             from ..core.end_user import apply_end_user_attributes
             from ..core.session import apply_session_attributes
@@ -272,7 +275,7 @@ def _decorate_span(
                 version=version,
                 tags=tags,
                 metadata=metadata,
-                attributes=merged_attrs,
+                attributes=_span_attrs(),
             )
             apply_session_attributes(span, session_id, is_root=is_root)
             apply_end_user_attributes(span, end_user_id, end_user_metadata, is_root=is_root)
@@ -489,7 +492,7 @@ def _decorate_span(
                         version=version,
                         tags=tags,
                         metadata=metadata,
-                        attributes=merged_attrs,
+                        attributes=_span_attrs(),
                     )
                     # Session/end-user belong to the trace root only.
                     span_is_root = is_root and not span_context.has_auto_root
@@ -564,7 +567,7 @@ def _decorate_span(
                     version=version,
                     tags=tags,
                     metadata=metadata,
-                    attributes=merged_attrs,
+                    attributes=_span_attrs(),
                 )
                 # Session/end-user belong to the trace root only.
                 span_is_root = is_root and not span_context.has_auto_root

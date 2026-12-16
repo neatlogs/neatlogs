@@ -18,12 +18,11 @@ from opentelemetry.trace import SpanKind
 
 from .attribute_processor import UnifiedAttributeProcessor
 from .backtracking import StepSequenceTracker, apply_provenance_attributes
-from .code_location import user_call_site
+from .code_location import capture_enabled, user_call_site
 from .error_sanitization import sanitize_error_snapshot
 from .logger import get_logger
 from .span_kind import SEMANTIC_SPAN_KINDS, resolve_explicit_span_kind
-from .vcs import DIRTY, REVISION
-from .vcs import dirty as vcs_dirty
+from .vcs import DIRTY, REVISION, known_dirty
 
 logger = get_logger()
 
@@ -125,9 +124,8 @@ def _apply_vcs_dirty(span: Span) -> None:
     try:
         resource = getattr(span, "resource", None)
         sha = resource.attributes.get(REVISION) if resource is not None else None
-        value = vcs_dirty(sha)
-        if value is not None:
-            span.set_attribute(DIRTY, value)
+        if known_dirty(sha):
+            span.set_attribute(DIRTY, True)
     except Exception:
         pass
 
@@ -148,9 +146,7 @@ class NeatlogsSpanProcessor(SpanProcessor):
         self.own_all_spans = own_all_spans
         self.environment = environment
         self.release = release
-        self._capture_code_location = os.getenv(
-            "NEATLOGS_CAPTURE_CODE_LOCATION", ""
-        ).strip().lower() not in ("0", "false", "no")
+        self._capture_code_location = capture_enabled()
         self._trace_step_seq = StepSequenceTracker()
 
         self._init_processor()
@@ -277,8 +273,7 @@ class NeatlogsSpanProcessor(SpanProcessor):
                         release=self.release,
                         is_root=span.parent is None,
                     )
-                    if span.parent is None:
-                        _apply_vcs_dirty(span)
+                    _apply_vcs_dirty(span)
                     self._active_spans[span.context.span_id] = span
                     self._owned_span_ids.add(span.context.span_id)
                     marker = _verification_marker_from_env()

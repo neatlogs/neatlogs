@@ -524,10 +524,10 @@ def init(
         )
     if pii_span_types is not None:
         resource_attrs["neatlogs.pii.span_types"] = ",".join(pii_span_types)
-    from .core.vcs import detect as detect_vcs
+    from .core.vcs import with_vcs
 
-    resource_attrs.update(detect_vcs(release_resolved))
-    resource = Resource.create(resource_attrs)
+    base_resource = Resource.create(resource_attrs)
+    resource = with_vcs(base_resource, release_resolved)
 
     global _session_config
     _session_config["user_id"] = user_id
@@ -567,7 +567,9 @@ def init(
         # unknown_service sentinel). Best-effort: never fail init on a custom provider.
         try:
             if getattr(provider, "resource", None) is not None:
-                provider._resource = provider.resource.merge(resource)
+                provider._resource = with_vcs(
+                    provider.resource.merge(base_resource), release_resolved
+                )
         except Exception:  # noqa: BLE001
             if debug:
                 logger.debug("Could not merge neatlogs resource onto provided provider")

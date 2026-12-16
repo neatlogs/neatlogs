@@ -138,26 +138,40 @@ def is_application_file(filename: str) -> bool:
     return not _is_library_file(filename)
 
 
+def _application_frame() -> Any:
+    _load_configured_packages()
+    frame = sys._getframe(1)
+    for _ in range(_MAX_FRAMES):
+        if frame is None or is_application_file(frame.f_code.co_filename):
+            return frame
+        frame = frame.f_back
+    return None
+
+
+def application_source_file() -> Optional[str]:
+    """Absolute path of the nearest application file on the stack."""
+    try:
+        frame = _application_frame()
+        return None if frame is None else os.path.abspath(frame.f_code.co_filename)
+    except Exception:
+        return None
+
+
 def user_call_site() -> Optional[Dict[str, Any]]:
     """``code.*`` attributes of the nearest application frame on the stack."""
     try:
-        _load_configured_packages()
-        frame = sys._getframe(1)
+        frame = _application_frame()
+        if frame is None:
+            return None
+        code = frame.f_code
+        attrs: Dict[str, Any] = {
+            "code.file.path": code_file_path(code.co_filename),
+            "code.line.number": frame.f_lineno,
+            "code.function.name": getattr(code, "co_qualname", code.co_name),
+        }
+        module = frame.f_globals.get("__name__")
+        if isinstance(module, str):
+            attrs["code.namespace"] = module
+        return attrs
     except Exception:
         return None
-    depth = 0
-    while frame is not None and depth < _MAX_FRAMES:
-        code = frame.f_code
-        if is_application_file(code.co_filename):
-            attrs: Dict[str, Any] = {
-                "code.file.path": code_file_path(code.co_filename),
-                "code.line.number": frame.f_lineno,
-                "code.function.name": getattr(code, "co_qualname", code.co_name),
-            }
-            module = frame.f_globals.get("__name__")
-            if isinstance(module, str):
-                attrs["code.namespace"] = module
-            return attrs
-        frame = frame.f_back
-        depth += 1
-    return None

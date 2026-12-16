@@ -1,11 +1,16 @@
 """Which commit of the application's own repository this process is running.
 
-Sources, first match wins: an explicit ``release`` that is a full commit SHA
-(``init(release=...)`` / ``NEATLOGS_RELEASE``), ``vcs.*`` attributes the
-application set itself (``OTEL_RESOURCE_ATTRIBUTES`` or its own provider), the
-checkout the code runs from, then a hosting or CI platform's commit variable
-(trusted only when that platform's own marker variable is set). Branch and
-repository are only combined with a commit they belong to.
+Sources, first match wins:
+
+1. an explicit ``release`` that is a full commit SHA;
+2. ``vcs.*`` attributes the application set on the resource itself;
+3. the checkout that tracks the source file which set up the SDK;
+4. a hosting platform's commit variable, or a CI platform's when the code runs
+   inside a checkout at that commit. Both need the platform's marker variable.
+
+Nothing is sent when none applies: the working directory says where a process
+was started, not which code it runs. A branch or repository is only sent with
+the commit it was read with, or when another source names the same commit.
 """
 
 from __future__ import annotations
@@ -14,10 +19,8 @@ import os
 import re
 import shutil
 import subprocess
-import sys
-import sysconfig
 import threading
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 REVISION = "vcs.ref.head.revision"
@@ -31,9 +34,7 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 _SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(?!//)(\S+)$")
 _MAX_FILE_BYTES = 1 << 20
 _DIRTY_TIMEOUT_S = 2.0
-
-_dirty_lock = threading.Lock()
-_dirty_checks: Dict[str, Tuple[object, bool]] = {}
+_MAX_RESOURCES = 64
 
 
 def valid_sha(value: Any) -> Optional[str]:
@@ -82,6 +83,15 @@ def _marker_set(env: Mapping[str, str], name: str) -> bool:
     return bool(value) and value not in ("0", "false")
 
 
+def without_repository_credentials(attributes: Dict[str, Any]) -> Dict[str, Any]:
+    """Span attributes whose repository URL, if any, is safe to export."""
+    if REPOSITORY not in attributes:
+        return attributes
+    cleaned = {key: value for key, value in attributes.items() if key != REPOSITORY}
+    repository = normalize_repository_url(attributes[REPOSITORY])
+    return {**cleaned, REPOSITORY: repository} if repository else cleaned
+
+
 def _join_url(*parts: Optional[str]) -> Optional[str]:
     if any(not part for part in parts):
         return None
@@ -110,6 +120,20 @@ def _var(name: str) -> _Field:
 
 def _repo(name: str) -> _Field:
     return lambda env: normalize_repository_url(env.get(name))
+
+
+# Their variables describe the job's repository, which may not be the running code.
+_CI_PLATFORMS = frozenset(
+    (
+        "github_actions",
+        "gitlab_ci",
+        "circleci",
+        "buildkite",
+        "aws_codebuild",
+        "bitbucket_pipelines",
+        "azure_pipelines",
+    )
+)
 
 
 # (source, marker variable(s), commit, branch, repository)
@@ -287,11 +311,41 @@ def _origin_url(common_dir: str) -> Optional[str]:
     return None
 
 
-def read_local_git(start: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Read HEAD, branch and origin from ``.git`` files; no git binary needed."""
+def _is_tracked(git_dir: str, path: str) -> bool:
+    """Whether the index of the checkout lists ``path`` (index formats 2 and 3)."""
     try:
-        root, git_dir = _find_git_dir(start or os.getcwd())
-        if not git_dir:
+        with open(os.path.join(git_dir, "index"), "rb") as handle:
+            if handle.read(8) not in (b"DIRC\0\0\0\2", b"DIRC\0\0\0\3"):
+                return False
+            index = handle.read()
+    except OSError:
+        return False
+    name = path.encode("utf-8", "surrogateescape")
+    length = min(len(name), 0xFFF)
+    start = index.find(name + b"\0")
+    while start >= 4:
+        # The 16-bit flags before a name end with its length; format 3 may add 16 more.
+        for at in (start - 2, start - 4):
+            if int.from_bytes(index[at : at + 2], "big") & 0xFFF == length:
+                return True
+        start = index.find(name + b"\0", start + 1)
+    return False
+
+
+class Checkout(NamedTuple):
+    root: str
+    attributes: Dict[str, Any]
+    tracks_source: bool
+
+
+def read_checkout(source_file: Optional[str]) -> Optional[Checkout]:
+    """The repository holding ``source_file``, read from ``.git`` files."""
+    if not source_file:
+        return None
+    try:
+        path = os.path.realpath(source_file)
+        root, git_dir = _find_git_dir(os.path.dirname(path))
+        if not root or not git_dir:
             return None
         common_dir = _common_dir(git_dir)
         head = (_read_small(os.path.join(git_dir, "HEAD")) or "").strip()
@@ -304,9 +358,11 @@ def read_local_git(start: Optional[str] = None) -> Optional[Dict[str, Any]]:
             sha = valid_sha(head)
         if not sha:
             return None
-        attrs = _attributes(sha, "git", branch=branch, repository=_origin_url(common_dir))
-        attrs["_root"] = root
-        return attrs
+        return Checkout(
+            root,
+            _attributes(sha, "git", branch=branch, repository=_origin_url(common_dir)),
+            _is_tracked(git_dir, os.path.relpath(path, root).replace(os.sep, "/")),
+        )
     except Exception:
         return None
 
@@ -326,82 +382,112 @@ def _auto_detect_enabled(env: Mapping[str, str]) -> bool:
     return (env.get("NEATLOGS_VCS_DETECT") or "").strip().lower() not in ("0", "false", "no")
 
 
-def _checkout_start() -> str:
-    """The entry script's folder when it is the application's, else the working directory."""
-    from .code_location import is_application_file
+class CommitIdentity:
+    """The running commit, read once at setup and applied to exported resources."""
 
-    entry = getattr(sys.modules.get("__main__"), "__file__", None)
-    if isinstance(entry, str) and entry.endswith(".py"):
-        path = os.path.abspath(entry)
-        scripts = os.path.abspath(sysconfig.get_path("scripts") or os.sep)
-        if is_application_file(path) and os.path.dirname(path) != scripts:
-            return os.path.dirname(path)
-    return os.getcwd()
+    def __init__(
+        self,
+        release: Optional[str] = None,
+        *,
+        source_file: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        env = os.environ if env is None else env
+        self._release = valid_sha(release)
+        self._checkout: Optional[Checkout] = None
+        self._platform: Optional[Dict[str, Any]] = None
+        self._changed = False
+        self._resources: Dict[int, Tuple[Any, Any]] = {}
+        try:
+            if _auto_detect_enabled(env):
+                self._checkout = read_checkout(source_file)
+                self._platform = _from_platform(env)
+        except Exception:
+            pass
+        if self._checkout:
+            threading.Thread(
+                target=self._check_changes, name="neatlogs-vcs-dirty", daemon=True
+            ).start()
 
+    def _automatic(self) -> Optional[Dict[str, Any]]:
+        checkout, platform = self._checkout, self._platform
+        if checkout and checkout.tracks_source:
+            return checkout.attributes
+        if platform and (
+            platform[SOURCE] not in _CI_PLATFORMS
+            or (checkout and checkout.attributes[REVISION] == platform[REVISION])
+        ):
+            return platform
+        return None
 
-def _declared(attributes: Mapping[str, Any]) -> Dict[str, Any]:
-    # A source other than "otel" marks values an earlier setup of this SDK wrote.
-    if attributes.get(SOURCE) not in (None, "otel"):
-        return {}
-    values = {
-        REVISION: _text(attributes.get(REVISION)) or _text(attributes.get(_DEPRECATED_REVISION)),
-        BRANCH: _text(attributes.get(BRANCH)),
-        REPOSITORY: normalize_repository_url(attributes.get(REPOSITORY)),
-    }
-    return {key: value for key, value in values.items() if value}
-
-
-def detect(
-    release: Optional[str] = None,
-    *,
-    declared: Optional[Mapping[str, Any]] = None,
-    env: Optional[Mapping[str, str]] = None,
-    cwd: Optional[str] = None,
-) -> Dict[str, Any]:
-    """``vcs.*`` attributes for the running commit; empty when none is found."""
-    env = os.environ if env is None else env
-    own = _declared(declared or {})
-    details = {key: own[key] for key in (BRANCH, REPOSITORY) if key in own}
-    try:
-        explicit, declared_sha = valid_sha(release), valid_sha(own.get(REVISION))
-        auto = _auto_detect_enabled(env)
-        local = read_local_git(cwd or _checkout_start()) if auto else None
-        platform = _from_platform(env) if auto else None
-        if explicit:
-            found = _attributes(explicit, "release")
+    def attributes(self, declared: Mapping[str, Any]) -> Dict[str, Any]:
+        """``vcs.*`` values for a resource whose application set ``declared``."""
+        # A source other than "otel" marks values an earlier setup of this SDK wrote.
+        own = declared if declared.get(SOURCE) in (None, "otel") else {}
+        details = {
+            BRANCH: _text(own.get(BRANCH)),
+            REPOSITORY: normalize_repository_url(own.get(REPOSITORY)),
+        }
+        declared_sha = valid_sha(own.get(REVISION)) or valid_sha(own.get(_DEPRECATED_REVISION))
+        if self._release:
+            found = _attributes(self._release, "release")
         elif declared_sha:
             found = _attributes(declared_sha, "otel")
         else:
-            found = dict(local or platform or {})
+            found = dict(self._automatic() or {})
         if not found:
-            return details
-        sha = found[REVISION]
-        donors = [donor for donor in (local, platform) if donor and donor[REVISION] == sha]
-        if sha.startswith((own.get(REVISION) or "").lower()):
-            donors.insert(0, details)
-        for donor in donors:
-            for key in (BRANCH, REPOSITORY):
-                if key in donor:
-                    found.setdefault(key, donor[key])
-        if local and local[REVISION] == sha:
-            _start_dirty_check(local["_root"], sha)
-        return {key: value for key, value in found.items() if not key.startswith("_")}
-    except Exception:
-        return details
+            return {key: value for key, value in details.items() if value}
+        sources = [{REVISION: declared_sha, **details}]
+        sources.extend(
+            source
+            for source in (self._checkout and self._checkout.attributes, self._platform)
+            if source
+        )
+        for source in sources:
+            if source[REVISION] == found[REVISION]:
+                for key in (BRANCH, REPOSITORY):
+                    if source.get(key):
+                        found.setdefault(key, source[key])
+        return found
 
+    def apply(self, resource: Any) -> Any:
+        """``resource`` naming one commit with its own repository, without credentials."""
+        cached = self._resources.get(id(resource))
+        if cached and cached[0] is resource:
+            return cached[1]
+        from opentelemetry.sdk.resources import Resource
 
-def with_vcs(resource: Any, release: Optional[str] = None) -> Any:
-    """``resource`` naming one commit and its own repository, without credentials."""
-    from opentelemetry.sdk.resources import Resource
+        attributes = dict(resource.attributes)
+        found = self.attributes(attributes)
+        attributes.pop(REPOSITORY, None)
+        if REVISION in found:
+            for key in (REVISION, _DEPRECATED_REVISION, BRANCH, SOURCE):
+                attributes.pop(key, None)
+        attributes.update(found)
+        applied = (
+            resource
+            if attributes == dict(resource.attributes)
+            else Resource(attributes, resource.schema_url)
+        )
+        if len(self._resources) < _MAX_RESOURCES:
+            self._resources[id(resource)] = (resource, applied)
+        return applied
 
-    attributes = dict(resource.attributes)
-    found = detect(release, declared=attributes)
-    attributes.pop(REPOSITORY, None)
-    if REVISION in found:
-        for key in (REVISION, _DEPRECATED_REVISION, BRANCH, SOURCE):
-            attributes.pop(key, None)
-    attributes.update(found)
-    return Resource(attributes, resource.schema_url)
+    def has_changes(self, revision: Any) -> bool:
+        """True once uncommitted changes to ``revision`` were seen at startup.
+
+        False means "not known", never "clean": the check skips untracked files
+        and does not see later edits.
+        """
+        return self._changed and revision == self._checkout.attributes[REVISION]
+
+    def _check_changes(self) -> None:
+        try:
+            self._changed = _has_uncommitted_changes(
+                self._checkout.root, self._checkout.attributes[REVISION]
+            )
+        except Exception:
+            pass
 
 
 def _git_env() -> Dict[str, str]:
@@ -428,30 +514,3 @@ def _has_uncommitted_changes(root: str, sha: str) -> bool:
         and f"# branch.oid {sha}" in lines
         and any(line and not line.startswith("#") for line in lines)
     )
-
-
-def _start_dirty_check(root: str, sha: str) -> None:
-    check = object()
-    with _dirty_lock:
-        _dirty_checks[sha] = (check, False)
-
-    def run() -> None:
-        try:
-            changed = _has_uncommitted_changes(root, sha)
-        except Exception:
-            return
-        with _dirty_lock:
-            if changed and _dirty_checks.get(sha, (None, False))[0] is check:
-                _dirty_checks[sha] = (check, True)
-
-    threading.Thread(target=run, name="neatlogs-vcs-dirty", daemon=True).start()
-
-
-def known_dirty(sha: Optional[str]) -> bool:
-    """True once uncommitted changes were seen at startup.
-
-    False means "not known", never "clean": the check skips untracked files
-    and does not see later edits.
-    """
-    with _dirty_lock:
-        return _dirty_checks.get(sha or "", (None, False))[1]

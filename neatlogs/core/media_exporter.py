@@ -26,6 +26,7 @@ from .delivery import DeliveryDiagnostics
 from .media import PendingMediaStore, sanitize_media_attributes, sanitize_media_payload
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 from .upload_authority import MediaExportReceipt, UploadAuthority, UploadError
+from .vcs import CommitIdentity, without_repository_credentials
 
 logger = logging.getLogger(__name__)
 _MAX_MEDIA_REWRITE_DEPTH = 64
@@ -413,9 +414,13 @@ class TypedMediaSpanExporter(SpanExporter):
         authority: UploadAuthority | None,
         store: PendingMediaStore | None,
         diagnostics: DeliveryDiagnostics | None = None,
+        commit_identity: CommitIdentity | None = None,
     ) -> None:
         self._inner = inner
         self._store = store
+        # Applied here as well as at setup: a caller-owned provider keeps its own
+        # resource on tracers it created earlier.
+        self._commit_identity = commit_identity or CommitIdentity(env={})
         self._resolver = (
             _MediaResolver(authority, store, diagnostics, "span")
             if authority is not None and authority.available and store is not None
@@ -457,8 +462,10 @@ class TypedMediaSpanExporter(SpanExporter):
                     name=span.name,
                     context=span.context,
                     parent=span.parent,
-                    resource=span.resource,
-                    attributes=_replace_attributes(attributes, replacements, failures),
+                    resource=self._commit_identity.apply(span.resource),
+                    attributes=without_repository_credentials(
+                        _replace_attributes(attributes, replacements, failures)
+                    ),
                     events=[
                         Event(
                             event.name,

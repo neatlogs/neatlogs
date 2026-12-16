@@ -22,7 +22,7 @@ from .code_location import capture_enabled, user_call_site
 from .error_sanitization import sanitize_error_snapshot
 from .logger import get_logger
 from .span_kind import SEMANTIC_SPAN_KINDS, resolve_explicit_span_kind
-from .vcs import DIRTY, REVISION, known_dirty
+from .vcs import DIRTY, REVISION, CommitIdentity
 
 logger = get_logger()
 
@@ -120,11 +120,9 @@ def _apply_call_site(span: Span) -> None:
         pass
 
 
-def _apply_vcs_dirty(span: Span) -> None:
+def _apply_vcs_dirty(span: Span, identity: Optional[CommitIdentity]) -> None:
     try:
-        resource = getattr(span, "resource", None)
-        sha = resource.attributes.get(REVISION) if resource is not None else None
-        if known_dirty(sha):
+        if identity and identity.has_changes(span.resource.attributes.get(REVISION)):
             span.set_attribute(DIRTY, True)
     except Exception:
         pass
@@ -139,8 +137,10 @@ class NeatlogsSpanProcessor(SpanProcessor):
         own_all_spans: bool = False,
         environment: Optional[str] = None,
         release: Optional[str] = None,
+        commit_identity: Optional[CommitIdentity] = None,
     ):
         self.debug = debug
+        self._commit_identity = commit_identity
         self.mask = mask
         self.emit_completion_markers = emit_completion_markers
         self.own_all_spans = own_all_spans
@@ -273,7 +273,7 @@ class NeatlogsSpanProcessor(SpanProcessor):
                         release=self.release,
                         is_root=span.parent is None,
                     )
-                    _apply_vcs_dirty(span)
+                    _apply_vcs_dirty(span, self._commit_identity)
                     self._active_spans[span.context.span_id] = span
                     self._owned_span_ids.add(span.context.span_id)
                     marker = _verification_marker_from_env()

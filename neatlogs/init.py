@@ -524,10 +524,12 @@ def init(
         )
     if pii_span_types is not None:
         resource_attrs["neatlogs.pii.span_types"] = ",".join(pii_span_types)
-    from .core.vcs import with_vcs
+    from .core.code_location import application_source_file
+    from .core.vcs import CommitIdentity
 
+    commit_identity = CommitIdentity(release_resolved, source_file=application_source_file())
     base_resource = Resource.create(resource_attrs)
-    resource = with_vcs(base_resource, release_resolved)
+    resource = commit_identity.apply(base_resource)
 
     global _session_config
     _session_config["user_id"] = user_id
@@ -567,9 +569,7 @@ def init(
         # unknown_service sentinel). Best-effort: never fail init on a custom provider.
         try:
             if getattr(provider, "resource", None) is not None:
-                provider._resource = with_vcs(
-                    provider.resource.merge(base_resource), release_resolved
-                )
+                provider._resource = commit_identity.apply(provider.resource.merge(base_resource))
         except Exception:  # noqa: BLE001
             if debug:
                 logger.debug("Could not merge neatlogs resource onto provided provider")
@@ -624,6 +624,7 @@ def init(
     # NeatlogsSpanProcessor: pure pre-processing (attribute normalization + file logging)
     global _span_processor
     _span_processor = NeatlogsSpanProcessor(
+        commit_identity=commit_identity,
         debug=debug,
         mask=mask,
         emit_completion_markers=False,
@@ -660,6 +661,7 @@ def init(
             _upload_authority,
             _media_store,
             diagnostics=_delivery_diagnostics,
+            commit_identity=commit_identity,
         )
         completion_processor = CompletionMarkerSpanProcessor(
             _span_processor,

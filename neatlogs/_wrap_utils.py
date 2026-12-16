@@ -548,15 +548,22 @@ def _bootstrap_from_env(api_key: str) -> None:
 
     workflow_name = _wrapper_config.get("workflow_name") or "neatlogs-app"
 
+    from .core.backtracking import resolve_provenance
+    from .core.code_location import application_source_file
+    from .core.vcs import CommitIdentity
+    from .version import __version__
+
     resource_attrs: Dict[str, Any] = {
         SERVICE_NAME: workflow_name,
+        "neatlogs.sdk.version": __version__,
         "neatlogs.workflow_name": workflow_name,
     }
     session_id = _wrapper_config.get("session_id")
     if session_id:
         resource_attrs["session.id"] = session_id
 
-    resource = Resource.create(resource_attrs)
+    commit_identity = CommitIdentity(resolve_provenance()[1], source_file=application_source_file())
+    resource = commit_identity.apply(Resource.create(resource_attrs))
     provider = TracerProvider(
         resource=resource,
         span_limits=default_span_limits(),
@@ -586,6 +593,7 @@ def _bootstrap_from_env(api_key: str) -> None:
         authority,
         media_store,
         diagnostics=diagnostics,
+        commit_identity=commit_identity,
     )
     provider.add_span_processor(
         ObservableBatchSpanProcessor(

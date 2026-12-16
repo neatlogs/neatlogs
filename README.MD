@@ -349,6 +349,32 @@ NEATLOGS_ENDPOINT=https://ingest.neatlogs.com   # optional — this is the defau
 
 Get your API key from the [NeatLogs dashboard](https://app.neatlogs.com). Full `init()` options: [reference](https://docs.neatlogs.com/reference/init-reference).
 
+### Commit and source location
+
+Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
+`vcs.ref.head.name`, `vcs.repository.url.full`) so it can be matched to your code. The SDK
+takes the first of: `init(release=...)` / `NEATLOGS_RELEASE` when it is a full commit SHA,
+`vcs.*` values you set in `OTEL_RESOURCE_ATTRIBUTES`, the `.git` checkout that tracks the file
+calling `init()`, then your host's commit variable (Vercel, Netlify, Render, Railway, Heroku and
+others). A CI job's variable is used when the code runs inside that job's checkout. Otherwise no
+commit is sent: the folder a process is started from does not say which code it runs. The branch
+and repository are only sent when they belong to the same commit, and never with credentials.
+`neatlogs.vcs.dirty` is set when uncommitted changes were seen at startup; its absence does not
+mean the checkout was clean. Most container images ship without `.git`, so pass the commit at
+build time:
+
+```dockerfile
+ARG GIT_SHA
+ENV NEATLOGS_RELEASE=$GIT_SHA   # docker build --build-arg GIT_SHA=$(git rev-parse HEAD) .
+```
+
+Spans also record the file and line of your code that started them, including spans the SDK
+captures automatically. The path is never absolute: it starts at your repository, or at your
+application's folder when there is no `.git`. `neatlogs.code.file.revision` is the trace's
+commit when git confirms that it holds the file; without a `git` binary nothing is confirmed. If your application is installed into `site-packages`, name its
+packages with `NEATLOGS_SOURCE_PACKAGES=my_app,my_lib`. Turn these off with
+`NEATLOGS_VCS_DETECT=false` and `NEATLOGS_CAPTURE_CODE_LOCATION=false`.
+
 ### Doctor diagnostics
 
 Validate the SDK's final normalized and masked telemetry envelope without sending data:

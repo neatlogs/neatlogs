@@ -8,6 +8,7 @@ Usage:
     >>> # runner.run() / runner.run_async() are now traced
 """
 
+import logging
 import threading
 import time
 from typing import Any
@@ -16,8 +17,13 @@ from opentelemetry.trace import StatusCode
 
 from ._wrap_utils import attach_as_current, detach, get_tracer, serialize
 
+logger = logging.getLogger(__name__)
+
 _ADK_BIND_LOCK = threading.RLock()
 _ADK_BOUND = False
+_ADK_RANGE_WARNED = False
+_ADK_LEGACY_MODEL_SPANS = False
+_PATCHED_MODELS: set = set()
 
 
 class _ContextualGoogleADKTracer:
@@ -86,6 +92,150 @@ def wrap_google_adk(runner: Any) -> Any:
     return runner
 
 
+def _adk_outside_instrumented_range() -> tuple[str, str] | None:
+    """Return (installed, supported) when the installed google-adk is unsupported.
+
+    The OpenInference ADK instrumentor is what produces the agent and model
+    spans, and it instruments nothing outside its supported range: below that
+    range a wrapped runner yielded one span with no model call, output or
+    token usage, with only a dependency warning to show for it.
+    """
+    try:
+        import importlib.metadata as metadata
+
+        from openinference.instrumentation import google_adk as openinference_adk
+    except Exception:
+        return None
+
+    declared = getattr(openinference_adk, "_instruments", None)
+    if not declared:
+        return None
+    spec = declared[0] if isinstance(declared, (list, tuple)) else declared
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+
+    try:
+        from packaging.requirements import Requirement
+        from packaging.version import Version
+
+        installed = metadata.version("google-adk")
+        if Version(installed) in Requirement(spec.strip()).specifier:
+            return None
+    except Exception:
+        return None
+    return installed, spec.strip()
+
+
+def _last_content_text(contents: Any) -> str:
+    """Flatten the last request content to text."""
+    try:
+        last = contents[-1] if contents else None
+    except Exception:
+        return ""
+    parts = getattr(last, "parts", None) or []
+    return "\n".join(getattr(part, "text", "") or "" for part in parts)[:10000]
+
+
+def _response_text(response: Any) -> str:
+    content = getattr(response, "content", None)
+    parts = getattr(content, "parts", None) or []
+    return "".join(getattr(part, "text", "") or "" for part in parts)
+
+
+def _instrument_runner_model(runner: Any) -> None:
+    """Record the model call ourselves when the ADK instrumentor supports nothing.
+
+    ADK models subclass ``BaseLlm`` and override ``generate_content_async``, so
+    the patch goes on the instance the agent actually calls. Only used outside
+    the instrumentor's range, so the two never both emit a model span.
+    """
+    agent = getattr(runner, "agent", None)
+    model = getattr(agent, "model", None)
+    if model is None or id(model) in _PATCHED_MODELS:
+        return
+    original = getattr(model, "generate_content_async", None)
+    if original is None:
+        return
+
+    async def generate_content_async(llm_request, stream=False):
+        tracer = get_tracer()
+        name = getattr(llm_request, "model", None) or getattr(model, "model", None)
+        attributes = {
+            "openinference.span.kind": "LLM",
+            "neatlogs.span.kind": "llm",
+            "neatlogs.llm.provider": "google_adk",
+            "neatlogs.llm.model_name": str(name or ""),
+            "neatlogs.llm.is_streaming": bool(stream),
+        }
+        prompt = _last_content_text(getattr(llm_request, "contents", None))
+        if prompt:
+            attributes["input.value"] = prompt
+        span = tracer.start_span(name="google_adk.llm.generate_content", attributes=attributes)
+        start = time.perf_counter()
+        texts = []
+        usage = None
+        failure = None
+        try:
+            async for response in original(llm_request, stream=stream):
+                usage = getattr(response, "usage_metadata", None) or usage
+                text = _response_text(response)
+                if text:
+                    texts.append(text)
+                yield response
+        except GeneratorExit:
+            raise
+        except BaseException as exc:
+            failure = exc
+            span.set_status(StatusCode.ERROR, str(exc))
+            span.record_exception(exc)
+            raise
+        finally:
+            if texts:
+                span.set_attribute("output.value", "".join(texts)[:10000])
+            if usage is not None:
+                prompt_tokens = getattr(usage, "prompt_token_count", None)
+                output_tokens = getattr(usage, "candidates_token_count", None)
+                total_tokens = getattr(usage, "total_token_count", None)
+                if prompt_tokens:
+                    span.set_attribute("neatlogs.llm.usage.input_tokens", int(prompt_tokens))
+                if output_tokens:
+                    span.set_attribute("neatlogs.llm.usage.output_tokens", int(output_tokens))
+                if total_tokens:
+                    span.set_attribute("neatlogs.llm.usage.total_tokens", int(total_tokens))
+            span.set_attribute(
+                "neatlogs.llm.metrics.duration_ms",
+                round((time.perf_counter() - start) * 1000, 3),
+            )
+            if failure is None:
+                span.set_status(StatusCode.OK)
+            span.end()
+
+    # ADK models are pydantic models: bypass field validation for the swap.
+    object.__setattr__(model, "generate_content_async", generate_content_async)
+    _PATCHED_MODELS.add(id(model))
+
+
+def _warn_once_outside_instrumented_range() -> None:
+    global _ADK_RANGE_WARNED
+    if _ADK_RANGE_WARNED:
+        return
+    outside = _adk_outside_instrumented_range()
+    if outside is None:
+        return
+    installed, supported = outside
+    global _ADK_LEGACY_MODEL_SPANS
+    _ADK_LEGACY_MODEL_SPANS = True
+    _ADK_RANGE_WARNED = True
+    logger.warning(
+        "[neatlogs] google-adk %s is outside the range the ADK instrumentor supports (%s), "
+        "so Neatlogs records the runner and model spans itself. Upgrade google-adk to %s "
+        "for full agent-level tracing.",
+        installed,
+        supported,
+        supported,
+    )
+
+
 def _ensure_google_adk_bound() -> bool:
     """Bind ADK OpenInference instrumentation to the provider active now."""
     from opentelemetry.sdk.trace import TracerProvider
@@ -114,6 +264,7 @@ def _ensure_google_adk_bound() -> bool:
             tracer_provider=provider_for_openinference(_ContextualGoogleADKProvider())
         )
         _ADK_BOUND = True
+        _warn_once_outside_instrumented_range()
         return True
 
 
@@ -134,7 +285,11 @@ def _reset_google_adk_binding() -> None:
 
 def _get_runner_attributes(runner: Any) -> dict:
     """Extract runner metadata as span attributes."""
-    attrs = {"neatlogs.span.kind": "workflow"}
+    attrs = {
+        "neatlogs.span.kind": "workflow",
+        # OpenInference consumers (and Neatlogs' own span-kind tests) read this key.
+        "openinference.span.kind": "WORKFLOW",
+    }
 
     app_name = getattr(runner, "app_name", None)
     if app_name:
@@ -325,6 +480,8 @@ def _patch_run(runner: Any) -> None:
 
     def patched_run(*args, **kwargs):
         _ensure_google_adk_bound()
+        if _ADK_LEGACY_MODEL_SPANS:
+            _instrument_runner_model(runner)
         tracer = get_tracer()
         attrs = _get_runner_attributes(runner)
 
@@ -388,6 +545,8 @@ def _patch_run_async(runner: Any) -> None:
     # and break iteration. We stream events through, then finalize the span.
     async def patched_run_async(*args, **kwargs):
         _ensure_google_adk_bound()
+        if _ADK_LEGACY_MODEL_SPANS:
+            _instrument_runner_model(runner)
         tracer = get_tracer()
         attrs = _get_runner_attributes(runner)
 

@@ -225,7 +225,8 @@ def trace(
     # returns a context rooted at the neatlogs parent (or empty). When there is no
     # neatlogs parent, an empty context makes the span a true neatlogs root.
     if is_in_active_trace:
-        parent_ctx = _neatlogs_root_kwargs().get("context") or get_current()
+        explicit_ctx = _neatlogs_root_kwargs().get("context")
+        parent_ctx = explicit_ctx if explicit_ctx is not None else get_current()
     else:
         parent_ctx = Context()
 

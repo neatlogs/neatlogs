@@ -7,13 +7,22 @@ auto-root wrappers, that nested child spans do not carry it, and that
 """
 
 import asyncio
+import contextvars
+import time
 from types import SimpleNamespace
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import neatlogs
-from neatlogs._wrap_utils import set_neatlogs_provider
+from neatlogs._wrap_utils import (
+    _has_active_recording_parent,
+    _neatlogs_root_kwargs,
+    set_neatlogs_provider,
+)
 from neatlogs.core.context import trace as nl_trace
 from neatlogs.core.end_user import END_USER_ID_KEY, END_USER_METADATA_KEY
 from neatlogs.core.identity import (
@@ -27,6 +36,7 @@ from neatlogs.core.session import (
     SESSION_ID_KEY,
     SESSION_NAME_KEY,
     SESSION_PARENT_ID_KEY,
+    _redact_pem_private_keys,
     apply_session_attributes,
     sanitize_session_name,
 )
@@ -880,8 +890,15 @@ def test_sanitize_session_name_caps_255_unicode_code_points():
             "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij123456 end",
             "JWT [REDACTED] end",
         ),
-        ("Key -----BEGIN PRIVATE KEY----- leak", "Key [REDACTED] leak"),
-        ("Key -----BEGIN RSA PRIVATE KEY----- leak", "Key [REDACTED] leak"),
+        ("Key -----BEGIN " + "PRIVATE KEY----- leak", "Key [REDACTED]"),
+        ("Key -----BEGIN " + "RSA PRIVATE KEY----- leak", "Key [REDACTED]"),
+        ("Key -----BEGIN " + "PRIVATE KEY-----", "Key [REDACTED]"),
+        (
+            "Key -----BEGIN "
+            + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG\n-----END "
+            + "PRIVATE KEY----- ok",
+            "Key [REDACTED] ok",
+        ),
         (
             "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEI1234567890abcdef123456\n-----END EC PRIVATE KEY----- ok",
             "[REDACTED] ok",
@@ -890,6 +907,44 @@ def test_sanitize_session_name_caps_255_unicode_code_points():
             "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB",
             "[REDACTED]",
         ),
+        # Unclosed short (<24-char) PEM body, unclosed RFC 1421 encrypted PEM, and truncated header.
+        ("-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE1234", "[REDACTED]"),
+        (
+            "Key -----BEGIN "
+            + "RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+            + "DEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIEshort",
+            "Key [REDACTED]",
+        ),
+        (
+            "-----BEGIN "
+            + "RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+            + "DEK-Info: AES-128-CBC,0123456789ABCDEF\nMIIE\n-----END "
+            + "RSA PRIVATE KEY----- ok",
+            "[REDACTED] ok",
+        ),
+        ("Title -----BEGIN " + "RSA PRIVATE", "Title [REDACTED]"),
+        ("Title -----BEGIN " + "PRIVATE KEY---", "Title [REDACTED]"),
+        ("Title -----BEGIN " + "EC-DSA PRIVATE", "Title [REDACTED]"),
+        # Public PEM headers are not private keys and must not false-positive; a
+        # subsequent private key banner on the same line still redacts cleanly.
+        ("Check -----BEGIN PUBLIC KEY----- ok", "Check -----BEGIN PUBLIC KEY----- ok"),
+        (
+            "-----BEGIN PUBLIC KEY----- TEST -----BEGIN " + "PRIVATE KEY----- secret",
+            "-----BEGIN PUBLIC KEY----- TEST [REDACTED]",
+        ),
+        # 2-segment / truncated JWTs, AWS ASIA, GitHub fine-grained PAT, Slack tokens.
+        ("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 end", "JWT [REDACTED] end"),
+        ("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.partial", "JWT [REDACTED]"),
+        ("aws ASIAIOSFODNN7EXAMPLE key", "aws [REDACTED] key"),
+        (
+            "gh github_pat_11ABCDEFG0123456789_abcdef0123456789",
+            "gh [REDACTED]",
+        ),
+        ("slack xoxb-1234567890-1234567890-abcdef123456", "slack [REDACTED]"),
+        ("slack xoxp-1234567890-abcdef", "slack [REDACTED]"),
+        ("slack xoxa-1234567890-abcdef", "slack [REDACTED]"),
+        ("slack xoxr-1234567890-abcdef", "slack [REDACTED]"),
+        ("slack xoxs-1234567890-abcdef", "slack [REDACTED]"),
         ("key nli_1234567890ab", "key [REDACTED]"),
         ("key nlsa_1234567890ab", "key [REDACTED]"),
         ("key nloa_1234567890ab", "key [REDACTED]"),
@@ -904,8 +959,12 @@ def test_sanitize_session_name_caps_255_unicode_code_points():
         ("gh ghu_12345678901234567890", "gh [REDACTED]"),
         ("gh ghs_12345678901234567890", "gh [REDACTED]"),
         ("gh ghr_12345678901234567890", "gh [REDACTED]"),
-        # Control / bidi chars hidden inside a secret must not evade redaction.
+        # Control / bidi / zero-width / surrogate chars hidden inside a secret must not evade redaction.
         ("sk-\x00\u200e1234567890abcdef", "[REDACTED]"),
+        ("sk-" + "\u200bproj-1234567890abcdef", "[REDACTED]"),
+        ("sk-" + "\u00ad\u200c\u200d\u2060\ufeffproj-1234567890abcdef", "[REDACTED]"),
+        ("sk-" + "\x1fproj-1234567890abcdef", "[REDACTED]"),
+        ("sk-" + "\ud800proj-1234567890abcdef", "[REDACTED]"),
         # Normal English words containing "sk-" must not false-positive.
         ("task-implementation-plan-2026", "task-implementation-plan-2026"),
         ("risk-assessment-2026-q4", "risk-assessment-2026-q4"),
@@ -1004,3 +1063,580 @@ def test_unified_attribute_processor_preserves_session_name_and_parent():
     assert out[SESSION_ID_KEY] == "s_1"
     assert out[SESSION_NAME_KEY] == "Billing review"
     assert out[SESSION_PARENT_ID_KEY] == "s_parent"
+
+
+# ---------------------------------------------------------------------------
+# Round 2 hardening: isolated mode, per-call overrides with processor,
+# linear-time sanitizer edge cases, and ended-parent guards (NL-2458)
+# ---------------------------------------------------------------------------
+
+
+def _install_isolated_with_processor():
+    """Install a foreign host provider as OTel global and a private Neatlogs
+    provider with NeatlogsSpanProcessor so _isolation_active() is True."""
+    host_exporter = InMemorySpanExporter()
+    host_provider = TracerProvider()
+    host_provider.add_span_processor(SimpleSpanProcessor(host_exporter))
+    trace.set_tracer_provider(host_provider)
+
+    private_provider, private_exporter = _provider_with_neatlogs_processor()
+    set_neatlogs_provider(private_provider)
+    return host_provider, host_exporter, private_provider, private_exporter
+
+
+@pytest.mark.asyncio
+async def test_isolated_provider_with_processor_stamps_roots_only(monkeypatch):
+    """Production-realistic NeatlogsSpanProcessor + isolated private provider
+    across trace(), @span(kind='WORKFLOW'), @span(kind='TOOL') auto-root, and
+    @span(kind='MCP_TOOL', session_name=...) child non-stamping."""
+    monkeypatch.setenv("NEATLOGS_AUTO_ROOT", "true")
+    host_provider, host_exporter, private_provider, private_exporter = (
+        _install_isolated_with_processor()
+    )
+    try:
+        host_tracer = host_provider.get_tracer("foreign.host")
+
+        @neatlogs_span(
+            kind="MCP_TOOL",
+            tool_name="child_mcp_sync",
+            session_id="ignored_mcp_sid",
+            session_name="Ignored MCP Title",
+            parent_session_id="ignored_mcp_parent",
+        )
+        def child_mcp_sync():
+            return {"ok": True}
+
+        @neatlogs_span(
+            kind="MCP_TOOL",
+            tool_name="child_mcp_async",
+            session_id="ignored_amcp_sid",
+            session_name="Ignored Async MCP Title",
+            parent_session_id="ignored_amcp_parent",
+        )
+        async def child_mcp_async():
+            return {"ok": True}
+
+        @neatlogs_span(
+            kind="WORKFLOW",
+            session_id="iso_wf_s",
+            session_name="Isolated Workflow",
+            parent_session_id="iso_wf_parent",
+        )
+        async def isolated_workflow():
+            child_mcp_sync()
+            return await child_mcp_async()
+
+        @neatlogs_span(
+            kind="TOOL",
+            name="iso_standalone_tool",
+            session_id="iso_tool_s",
+            session_name="Isolated Tool Title",
+            parent_session_id="iso_tool_parent",
+        )
+        def isolated_tool():
+            return "done"
+
+        with host_tracer.start_as_current_span("host_request"):
+            with nl_trace(
+                "iso_trace_root",
+                session_id="iso_t_s",
+                session_name="Isolated Trace",
+                parent_session_id="iso_t_parent",
+            ):
+                with nl_trace(
+                    "iso_trace_child",
+                    session_id="ignored_t_s",
+                    session_name="Ignored Child Trace",
+                    parent_session_id="ignored_t_p",
+                ):
+                    pass
+
+            assert await isolated_workflow() == {"ok": True}
+            assert isolated_tool() == "done"
+
+        spans = private_exporter.get_finished_spans()
+        by_name = {s.name: s for s in spans}
+
+        # trace() root vs child
+        t_root = by_name["iso_trace_root"]
+        t_child = by_name["iso_trace_child"]
+        assert t_root.parent is None
+        assert t_root.attributes.get(SESSION_ID_KEY) == "iso_t_s"
+        assert t_root.attributes.get(SESSION_NAME_KEY) == "Isolated Trace"
+        assert t_root.attributes.get(SESSION_PARENT_ID_KEY) == "iso_t_parent"
+        assert t_child.parent is not None
+        assert SESSION_ID_KEY not in t_child.attributes
+        assert SESSION_NAME_KEY not in t_child.attributes
+        assert SESSION_PARENT_ID_KEY not in t_child.attributes
+
+        # @span(WORKFLOW) root vs @span(MCP_TOOL) sync/async children
+        wf_root = by_name["isolated_workflow"]
+        mcp_sync = by_name["child_mcp_sync.tool"]
+        mcp_async = by_name["child_mcp_async.tool"]
+        assert wf_root.parent is None
+        assert wf_root.attributes.get(SESSION_ID_KEY) == "iso_wf_s"
+        assert wf_root.attributes.get(SESSION_NAME_KEY) == "Isolated Workflow"
+        assert wf_root.attributes.get(SESSION_PARENT_ID_KEY) == "iso_wf_parent"
+        for child_span in (mcp_sync, mcp_async):
+            assert child_span.parent is not None
+            assert child_span.parent.span_id == wf_root.context.span_id
+            assert SESSION_ID_KEY not in child_span.attributes
+            assert SESSION_NAME_KEY not in child_span.attributes
+            assert SESSION_PARENT_ID_KEY not in child_span.attributes
+
+        # @span(TOOL) auto-root WORKFLOW vs TOOL child
+        tool_child = by_name["iso_standalone_tool"]
+        assert tool_child.parent is not None
+        auto_root = next(s for s in spans if s.context.span_id == tool_child.parent.span_id)
+        assert auto_root.parent is None
+        assert auto_root.attributes.get("neatlogs.auto_root") is True
+        assert auto_root.attributes.get(SESSION_ID_KEY) == "iso_tool_s"
+        assert auto_root.attributes.get(SESSION_NAME_KEY) == "Isolated Tool Title"
+        assert auto_root.attributes.get(SESSION_PARENT_ID_KEY) == "iso_tool_parent"
+        assert SESSION_ID_KEY not in tool_child.attributes
+        assert SESSION_NAME_KEY not in tool_child.attributes
+        assert SESSION_PARENT_ID_KEY not in tool_child.attributes
+
+        # Host span stayed completely untouched.
+        host_spans = host_exporter.get_finished_spans()
+        assert len(host_spans) == 1
+        assert SESSION_ID_KEY not in host_spans[0].attributes
+        assert SESSION_NAME_KEY not in host_spans[0].attributes
+        assert SESSION_PARENT_ID_KEY not in host_spans[0].attributes
+    finally:
+        set_neatlogs_provider(None)
+        private_provider.shutdown()
+        host_provider.shutdown()
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_percall_session_id_override_and_empty_clear_with_processor(monkeypatch, isolated):
+    """With NeatlogsSpanProcessor attached, per-call session_id='other' inside
+    identify(session_id='parent', session_name='Parent Title', parent_session_id='grand')
+    must NOT inherit outer session_name or parent_session_id (including auto-root
+    WORKFLOW spans), and explicit session_name='' / parent_session_id='' must clear
+    values pre-stamped during on_start()."""
+    monkeypatch.setenv("NEATLOGS_AUTO_ROOT", "true")
+    host_provider = None
+    if isolated:
+        host_provider, _, provider, exporter = _install_isolated_with_processor()
+    else:
+        provider, exporter = _provider_with_neatlogs_processor()
+        _install(provider)
+
+    try:
+
+        @neatlogs_span(kind="WORKFLOW", session_id="other")
+        def override_workflow():
+            return 1
+
+        @neatlogs_span(kind="TOOL", name="override_tool_span", session_id="other")
+        def override_tool():
+            return 2
+
+        @neatlogs_span(kind="WORKFLOW", session_name="")
+        def clear_name_workflow():
+            return 3
+
+        @neatlogs_span(kind="MCP_TOOL", tool_name="override_mcp", session_id="other")
+        def override_mcp():
+            return {"ok": True}
+
+        with identify(
+            session_id="parent",
+            session_name="Parent Title",
+            parent_session_id="grand",
+        ):
+            # 1. trace() switching session_id -> clears pre-stamped name & parent
+            with nl_trace("trace_other", session_id="other"):
+                pass
+
+            # 2. trace() switching session_id WITH explicit session_name -> keeps new name, clears parent
+            with nl_trace("trace_other_named", session_id="other", session_name="Other Title"):
+                pass
+
+            # 3. trace(kind="TOOL") auto-root switching session_id -> clears pre-stamped name & parent on auto-root
+            with nl_trace("trace_other_tool", kind="TOOL", session_id="other"):
+                pass
+
+            # 4. @span(WORKFLOW), @span(TOOL) auto-root, @span(MCP_TOOL) switching session_id
+            assert override_workflow() == 1
+            assert override_tool() == 2
+            assert override_mcp() == {"ok": True}
+
+            # 5. Same session, explicit empty / control-only session_name clears pre-stamped title
+            with nl_trace("trace_clear_empty_name", session_name=""):
+                pass
+            with nl_trace("trace_clear_ctrl_name", session_name="\x00\u202e   "):
+                pass
+            assert clear_name_workflow() == 3
+
+            # 6. Same session, explicit empty parent_session_id clears pre-stamped parent
+            with nl_trace("trace_clear_empty_parent", parent_session_id=""):
+                pass
+
+            # 7. Explicit same session_id='parent' STILL inherits session_name & parent_session_id
+            with nl_trace("trace_same_session", session_id="parent"):
+                pass
+
+        spans = exporter.get_finished_spans()
+        by_name = {s.name: s for s in spans}
+
+        for name in ("trace_other", "override_workflow", "override_mcp.tool"):
+            s = by_name[name]
+            assert s.parent is None
+            assert s.attributes.get(SESSION_ID_KEY) == "other"
+            assert SESSION_NAME_KEY not in s.attributes
+            assert SESSION_PARENT_ID_KEY not in s.attributes
+
+        named = by_name["trace_other_named"]
+        assert named.attributes.get(SESSION_ID_KEY) == "other"
+        assert named.attributes.get(SESSION_NAME_KEY) == "Other Title"
+        assert SESSION_PARENT_ID_KEY not in named.attributes
+
+        # Auto-root spans for trace(kind="TOOL") and @span(kind="TOOL")
+        for tool_name in ("trace_other_tool", "override_tool_span"):
+            child = by_name[tool_name]
+            assert child.parent is not None
+            assert SESSION_ID_KEY not in child.attributes
+            assert SESSION_NAME_KEY not in child.attributes
+            assert SESSION_PARENT_ID_KEY not in child.attributes
+            auto_root = next(s for s in spans if s.context.span_id == child.parent.span_id)
+            assert auto_root.parent is None
+            assert auto_root.attributes.get("neatlogs.auto_root") is True
+            assert auto_root.attributes.get(SESSION_ID_KEY) == "other"
+            assert SESSION_NAME_KEY not in auto_root.attributes
+            assert SESSION_PARENT_ID_KEY not in auto_root.attributes
+
+        for name in ("trace_clear_empty_name", "trace_clear_ctrl_name", "clear_name_workflow"):
+            s = by_name[name]
+            assert s.attributes.get(SESSION_ID_KEY) == "parent"
+            assert SESSION_NAME_KEY not in s.attributes
+            assert s.attributes.get(SESSION_PARENT_ID_KEY) == "grand"
+
+        cleared_parent = by_name["trace_clear_empty_parent"]
+        assert cleared_parent.attributes.get(SESSION_ID_KEY) == "parent"
+        assert cleared_parent.attributes.get(SESSION_NAME_KEY) == "Parent Title"
+        assert SESSION_PARENT_ID_KEY not in cleared_parent.attributes
+
+        same = by_name["trace_same_session"]
+        assert same.attributes.get(SESSION_ID_KEY) == "parent"
+        assert same.attributes.get(SESSION_NAME_KEY) == "Parent Title"
+        assert same.attributes.get(SESSION_PARENT_ID_KEY) == "grand"
+    finally:
+        set_neatlogs_provider(None)
+        provider.shutdown()
+        if host_provider is not None:
+            host_provider.shutdown()
+
+
+def test_delete_pre_stamped_session_attrs_fail_open_on_dict_and_ended_spans(
+    tracer_provider, in_memory_span_exporter
+):
+    """Fail-open deletion works on custom dict-backed spans and never raises on
+    ended / immutable OTel spans."""
+    _install(tracer_provider)
+
+    class DictBackedSpan:
+        def __init__(self):
+            self.attributes = {
+                SESSION_ID_KEY: "parent",
+                SESSION_NAME_KEY: "Pre-stamped Title",
+                SESSION_PARENT_ID_KEY: "grand",
+            }
+
+        def set_attribute(self, key, value):
+            self.attributes[key] = value
+
+    fake_span = DictBackedSpan()
+    with identify(session_id="parent", session_name="Pre-stamped Title", parent_session_id="grand"):
+        apply_session_attributes(fake_span, session_id="other", is_root=True)
+    assert fake_span.attributes == {SESSION_ID_KEY: "other"}
+
+    # Ended OTel span has immutable BoundedAttributes — must not raise.
+    tracer = trace.get_tracer(__name__)
+    with identify(session_id="parent", session_name="Parent Title", parent_session_id="grand"):
+        ended_span = tracer.start_span("already_ended")
+        ended_span.set_attribute(SESSION_NAME_KEY, "Parent Title")
+        ended_span.end()
+        apply_session_attributes(ended_span, session_id="other", is_root=True)
+        apply_session_attributes(ended_span, session_name="", parent_session_id="", is_root=True)
+
+
+def test_sanitize_session_name_padding_zero_width_surrogates_and_linear_time():
+    """Verify >4096 leading padding, zero-width / surrogate stripping, oversized
+    JWT truncation, trailing partial-token drop, and <50 ms linear-time bounds on
+    1 MiB payloads and 100,000 unclosed PEM headers."""
+    synth_sk = "sk-" + "proj-1234567890abcdef1234"
+
+    # > 4096 leading spaces / NULs / controls before a secret must still redact it.
+    assert sanitize_session_name(" " * 5000 + synth_sk) == "[REDACTED]"
+    assert sanitize_session_name("\x00" * 5000 + synth_sk) == "[REDACTED]"
+    assert sanitize_session_name(" \t\r\n\x00\u200b\u202e" * 1000 + synth_sk) == "[REDACTED]"
+    # Straddling the 65,536 raw-scan ceiling via mid-token continuation.
+    assert sanitize_session_name(" " * 65_530 + synth_sk) == "[REDACTED]"
+    # Past raw scan ceiling with only padding -> None (zero leak).
+    assert sanitize_session_name(" " * 70_000 + synth_sk) is None
+
+    # Truncated trailing partial token when token_start > 0 is dropped cleanly.
+    truncated_tail = "Prefix " + "x" * 1010 + " " + "sk-" + "proj-" + "a" * 600
+    cleaned_tail = sanitize_session_name(truncated_tail)
+    assert cleaned_tail is not None
+    assert "sk-" not in cleaned_tail
+
+    # Oversized 2-segment / truncated JWT as a single token (token_start == 0) still redacts.
+    oversized_jwt = "eyJ" + "a" * 500 + ".eyJ" + "b" * 500 + "." + "c" * 1000
+    assert sanitize_session_name(oversized_jwt) == "[REDACTED]"
+
+    # Lone UTF-16 surrogates are stripped cleanly so output is valid UTF-8.
+    surrogate_title = sanitize_session_name("Hello \ud800world\udfff")
+    assert surrogate_title == "Hello world"
+    surrogate_title.encode("utf-8")
+    assert sanitize_session_name("\ud800\udc00\udfff") is None
+
+    # Unicode whitespace (NBSP, NEL, line separator, ideographic space) collapses to ASCII space.
+    assert sanitize_session_name("Hello\u00a0\x85\u2028\u3000World") == "Hello World"
+
+    # Linear-time execution (< 50 ms each) on 1 MiB inputs and 100,000 unclosed PEM headers.
+    pem_flood = ("-----BEGIN " + "PRIVATE KEY----- ") * 100_000
+    adversarial_cases = [
+        ("1MiB spaces", " " * (1024 * 1024), None),
+        ("1MiB NULs", "\x00" * (1024 * 1024), None),
+        ("1MiB printable", "A" * (1024 * 1024), "A" * 255),
+        ("100k unclosed PEM", pem_flood, "[REDACTED]"),
+    ]
+    for label, payload, expected in adversarial_cases:
+        t0 = time.perf_counter()
+        result = sanitize_session_name(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert result == expected, f"unexpected output for {label}"
+        assert elapsed_ms < 50.0, f"{label} took {elapsed_ms:.2f} ms (expected < 50 ms)"
+
+    # Even without the pre-collapse scan cap, _redact_pem_private_keys is O(N).
+    t0 = time.perf_counter()
+    assert _redact_pem_private_keys(pem_flood) == "[REDACTED]"
+    direct_pem_ms = (time.perf_counter() - t0) * 1000
+    assert direct_pem_ms < 50.0, f"direct PEM scan took {direct_pem_ms:.2f} ms (expected < 50 ms)"
+
+
+def test_ended_parent_non_isolated_never_stamps_root_only_session_attrs():
+    """In non-isolated mode, delayed spans running under an ended parent or a
+    NonRecordingSpan parent have a non-None span.parent and must NEVER receive
+    root-only session attributes."""
+    provider, exporter = _provider_with_neatlogs_processor()
+    _install(provider)
+    try:
+        tracer = trace.get_tracer(__name__)
+
+        @neatlogs_span(
+            kind="WORKFLOW",
+            name="late_under_otel_parent",
+            session_id="late_s1",
+            session_name="Late Title 1",
+            parent_session_id="late_p1",
+        )
+        def late_under_otel_parent():
+            return "ok"
+
+        @neatlogs_span(
+            kind="WORKFLOW",
+            name="late_under_nl_parent",
+            session_id="late_s2",
+            session_name="Late Title 2",
+            parent_session_id="late_p2",
+        )
+        def late_under_nl_parent():
+            return "ok"
+
+        @neatlogs_span(
+            kind="WORKFLOW",
+            name="under_non_recording",
+            session_id="late_s3",
+            session_name="Late Title 3",
+            parent_session_id="late_p3",
+        )
+        def under_non_recording():
+            return "ok"
+
+        # 1. Ended OTel span captured in copied context (no _NEATLOGS_ACTIVE_KEY).
+        with tracer.start_as_current_span("ended_otel_parent") as p1:
+            otel_copied = contextvars.copy_context()
+            p1_span_id = p1.context.span_id
+        assert not p1.is_recording()
+        otel_copied.run(late_under_otel_parent)
+
+        # 2. Ended Neatlogs trace() span captured in copied context.
+        with nl_trace("ended_nl_parent", session_id="orig_s", session_name="Orig Title") as p2:
+            nl_copied = contextvars.copy_context()
+            p2_span_id = p2.context.span_id
+        assert not p2.is_recording()
+
+        def _run_delayed_nl():
+            with nl_trace(
+                "late_trace_under_nl_parent",
+                session_id="late_t_s",
+                session_name="Late Trace Title",
+                parent_session_id="late_t_p",
+            ):
+                pass
+            late_under_nl_parent()
+
+        nl_copied.run(_run_delayed_nl)
+
+        # 3. NonRecordingSpan parent with a valid SpanContext.
+        non_rec_ctx = trace.SpanContext(
+            trace_id=0x11111111111111111111111111111111,
+            span_id=0x2222222222222222,
+            is_remote=False,
+            trace_flags=trace.TraceFlags(trace.TraceFlags.SAMPLED),
+        )
+        with trace.use_span(trace.NonRecordingSpan(non_rec_ctx)):
+            under_non_recording()
+
+        # 4. Direct apply_session_attributes(..., is_root=True) on a child span is blocked.
+        with tracer.start_as_current_span("direct_root"):
+            with tracer.start_as_current_span("direct_child") as child_span:
+                apply_session_attributes(
+                    child_span,
+                    session_id="forced_s",
+                    is_root=True,
+                    session_name="Forced Title",
+                    parent_session_id="forced_p",
+                )
+
+        by_name = {s.name: s for s in exporter.get_finished_spans()}
+        assert by_name["late_under_otel_parent"].parent.span_id == p1_span_id
+        assert by_name["late_trace_under_nl_parent"].parent.span_id == p2_span_id
+        assert by_name["late_under_nl_parent"].parent.span_id == p2_span_id
+        assert by_name["under_non_recording"].parent.span_id == non_rec_ctx.span_id
+        assert by_name["direct_child"].parent is not None
+
+        for child_name in (
+            "late_under_otel_parent",
+            "late_trace_under_nl_parent",
+            "late_under_nl_parent",
+            "under_non_recording",
+            "direct_child",
+        ):
+            attrs = by_name[child_name].attributes
+            assert SESSION_ID_KEY not in attrs, f"{child_name} unexpectedly stamped session.id"
+            assert SESSION_NAME_KEY not in attrs, f"{child_name} unexpectedly stamped session.name"
+            assert (
+                SESSION_PARENT_ID_KEY not in attrs
+            ), f"{child_name} unexpectedly stamped session.parent_id"
+    finally:
+        set_neatlogs_provider(None)
+        provider.shutdown()
+
+
+def test_ended_parent_isolated_copied_context_starts_fresh_root_and_auto_root(monkeypatch):
+    """In isolated mode, a copied context whose Neatlogs parent span has already
+    ended must report _has_active_recording_parent() == False (agreeing with
+    _neatlogs_root_kwargs()), starting a clean root / auto-root rather than
+    inheriting a stale active flag or leaking into a foreign host span."""
+    monkeypatch.setenv("NEATLOGS_AUTO_ROOT", "true")
+    host_provider, host_exporter, private_provider, private_exporter = (
+        _install_isolated_with_processor()
+    )
+    try:
+        host_tracer = host_provider.get_tracer("foreign.host")
+
+        with nl_trace("iso_parent", session_id="s_orig", session_name="Original") as parent_span:
+            copied = contextvars.copy_context()
+            parent_trace_id = parent_span.context.trace_id
+        assert not parent_span.is_recording()
+
+        @neatlogs_span(
+            kind="TOOL",
+            name="iso_delayed_tool",
+            session_id="s_tool_delayed",
+            session_name="Delayed Tool Root",
+            parent_session_id="p_tool_delayed",
+        )
+        def delayed_tool():
+            return "tool_ok"
+
+        def _run_after_parent_ended():
+            # Even with an active foreign host span on the global context,
+            # Neatlogs agrees there is no active Neatlogs parent.
+            with host_tracer.start_as_current_span("foreign_during_delayed"):
+                assert _has_active_recording_parent() is False
+                root_ctx = _neatlogs_root_kwargs().get("context")
+                assert root_ctx is not None
+                assert not trace.get_current_span(root_ctx).get_span_context().is_valid
+
+                with nl_trace(
+                    "iso_delayed_trace",
+                    session_id="s_delayed",
+                    session_name="Delayed Trace Root",
+                    parent_session_id="p_delayed",
+                ):
+                    pass
+
+                assert delayed_tool() == "tool_ok"
+
+        copied.run(_run_after_parent_ended)
+
+        spans = private_exporter.get_finished_spans()
+        by_name = {s.name: s for s in spans}
+
+        delayed_trace = by_name["iso_delayed_trace"]
+        assert delayed_trace.parent is None
+        assert delayed_trace.context.trace_id != parent_trace_id
+        assert delayed_trace.attributes.get(SESSION_ID_KEY) == "s_delayed"
+        assert delayed_trace.attributes.get(SESSION_NAME_KEY) == "Delayed Trace Root"
+        assert delayed_trace.attributes.get(SESSION_PARENT_ID_KEY) == "p_delayed"
+
+        tool_span = by_name["iso_delayed_tool"]
+        assert tool_span.parent is not None
+        assert tool_span.context.trace_id != parent_trace_id
+        assert SESSION_ID_KEY not in tool_span.attributes
+        assert SESSION_NAME_KEY not in tool_span.attributes
+        assert SESSION_PARENT_ID_KEY not in tool_span.attributes
+
+        auto_root = next(s for s in spans if s.context.span_id == tool_span.parent.span_id)
+        assert auto_root.parent is None
+        assert auto_root.attributes.get("neatlogs.auto_root") is True
+        assert auto_root.attributes.get(SESSION_ID_KEY) == "s_tool_delayed"
+        assert auto_root.attributes.get(SESSION_NAME_KEY) == "Delayed Tool Root"
+        assert auto_root.attributes.get(SESSION_PARENT_ID_KEY) == "p_tool_delayed"
+
+        # Foreign host span stayed untouched and separate.
+        host_spans = host_exporter.get_finished_spans()
+        assert len(host_spans) == 1
+        assert host_spans[0].context.trace_id != delayed_trace.context.trace_id
+        assert host_spans[0].context.trace_id != auto_root.context.trace_id
+        assert SESSION_ID_KEY not in host_spans[0].attributes
+    finally:
+        set_neatlogs_provider(None)
+        private_provider.shutdown()
+        host_provider.shutdown()
+
+
+def test_trace_preserves_empty_explicit_context_over_global_current(monkeypatch):
+    """Regression test for context.py: an empty Context() returned by
+    _neatlogs_root_kwargs() is falsy as a dict and must NOT fall back via `or`
+    to otel_context.get_current()."""
+    from opentelemetry.context import Context
+
+    host_provider, _, private_provider, private_exporter = _install_isolated_with_processor()
+    try:
+        host_tracer = host_provider.get_tracer("foreign.host")
+        monkeypatch.setattr("neatlogs._wrap_utils._has_active_recording_parent", lambda: True)
+        monkeypatch.setattr(
+            "neatlogs._wrap_utils._neatlogs_root_kwargs", lambda: {"context": Context()}
+        )
+
+        with host_tracer.start_as_current_span("foreign_parent") as foreign_span:
+            with nl_trace("detached_span"):
+                pass
+
+        finished = next(
+            s for s in private_exporter.get_finished_spans() if s.name == "detached_span"
+        )
+        assert finished.parent is None
+        assert finished.context.trace_id != foreign_span.context.trace_id
+    finally:
+        set_neatlogs_provider(None)
+        private_provider.shutdown()
+        host_provider.shutdown()

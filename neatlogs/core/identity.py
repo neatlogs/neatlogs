@@ -24,6 +24,10 @@ from contextvars import ContextVar
 from typing import Any, Dict, Iterator, Optional
 
 _session_id: ContextVar[Optional[str]] = ContextVar("neatlogs.session_id", default=None)
+_session_name: ContextVar[Optional[str]] = ContextVar("neatlogs.session_name", default=None)
+_parent_session_id: ContextVar[Optional[str]] = ContextVar(
+    "neatlogs.parent_session_id", default=None
+)
 _end_user_id: ContextVar[Optional[str]] = ContextVar("neatlogs.end_user_id", default=None)
 _end_user_metadata: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "neatlogs.end_user_metadata", default=None
@@ -32,6 +36,14 @@ _end_user_metadata: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
 
 def current_session_id() -> Optional[str]:
     return _session_id.get()
+
+
+def current_session_name() -> Optional[str]:
+    return _session_name.get()
+
+
+def current_parent_session_id() -> Optional[str]:
+    return _parent_session_id.get()
 
 
 def current_end_user_id() -> Optional[str]:
@@ -47,15 +59,29 @@ def identify(
     session_id: Optional[str] = None,
     end_user_id: Optional[str] = None,
     end_user_metadata: Optional[Dict[str, Any]] = None,
+    session_name: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
 ) -> Iterator[None]:
     """Bind session / end-user identity for the enclosed block.
 
     Only non-None values are set, so nested ``identify()`` calls override one
-    field without clearing the others. Restores the previous values on exit.
+    field without clearing the others — with one intentional exception: when a
+    nested ``identify()`` switches to a different ``session_id`` without
+    passing ``session_name``, ``_session_name`` is reset to ``None`` for the
+    duration of the nested block so a child/subagent session never silently
+    inherits its parent's title. Restores all previous values on exit.
     """
     tokens = []
+    previous_session_id = _session_id.get()
+    session_changed = session_id is not None and session_id != previous_session_id
     if session_id is not None:
         tokens.append((_session_id, _session_id.set(session_id)))
+    if session_name is not None:
+        tokens.append((_session_name, _session_name.set(session_name)))
+    elif session_changed:
+        tokens.append((_session_name, _session_name.set(None)))
+    if parent_session_id is not None:
+        tokens.append((_parent_session_id, _parent_session_id.set(parent_session_id)))
     if end_user_id is not None:
         tokens.append((_end_user_id, _end_user_id.set(end_user_id)))
     if end_user_metadata is not None:

@@ -799,6 +799,18 @@
             "session.id"
           ],
           "target": "neatlogs.session.id"
+        },
+        "name": {
+          "sources": [
+            "neatlogs.session.name"
+          ],
+          "target": "neatlogs.session.name"
+        },
+        "parent_id": {
+          "sources": [
+            "neatlogs.session.parent_id"
+          ],
+          "target": "neatlogs.session.parent_id"
         }
       },
       "user": {

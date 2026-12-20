@@ -212,6 +212,8 @@ def _decorate_span(
     postprocess_result: Optional[Callable[[Any, Any, Dict[str, Any]], None]] = None,
     mask: Optional[Callable] = None,
     session_id: Optional[str] = None,
+    session_name: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
     end_user_id: Optional[str] = None,
     end_user_metadata: Optional[Dict[str, Any]] = None,
 ) -> Callable[[F], F]:
@@ -251,7 +253,13 @@ def _decorate_span(
             from ..core.end_user import apply_end_user_attributes
             from ..core.session import apply_session_attributes
 
-            apply_session_attributes(root, session_id, is_root=True)
+            apply_session_attributes(
+                root,
+                session_id,
+                is_root=True,
+                session_name=session_name,
+                parent_session_id=parent_session_id,
+            )
             apply_end_user_attributes(root, end_user_id, end_user_metadata, is_root=True)
 
         def _prepare_stream_span(span, args, kwargs, *, is_root: bool):
@@ -268,7 +276,13 @@ def _decorate_span(
                 metadata=metadata,
                 attributes=merged_attrs,
             )
-            apply_session_attributes(span, session_id, is_root=is_root)
+            apply_session_attributes(
+                span,
+                session_id,
+                is_root=is_root,
+                session_name=session_name,
+                parent_session_id=parent_session_id,
+            )
             apply_end_user_attributes(span, end_user_id, end_user_metadata, is_root=is_root)
             if mask is not None:
                 span.set_attribute("neatlogs.mask_id", register_mask(mask))
@@ -487,7 +501,13 @@ def _decorate_span(
                     )
                     # Session/end-user belong to the trace root only.
                     span_is_root = is_root and not span_context.has_auto_root
-                    apply_session_attributes(span, session_id, is_root=span_is_root)
+                    apply_session_attributes(
+                        span,
+                        session_id,
+                        is_root=span_is_root,
+                        session_name=session_name,
+                        parent_session_id=parent_session_id,
+                    )
                     apply_end_user_attributes(
                         span,
                         end_user_id,
@@ -562,7 +582,13 @@ def _decorate_span(
                 )
                 # Session/end-user belong to the trace root only.
                 span_is_root = is_root and not span_context.has_auto_root
-                apply_session_attributes(span, session_id, is_root=span_is_root)
+                apply_session_attributes(
+                    span,
+                    session_id,
+                    is_root=span_is_root,
+                    session_name=session_name,
+                    parent_session_id=parent_session_id,
+                )
                 apply_end_user_attributes(
                     span,
                     end_user_id,

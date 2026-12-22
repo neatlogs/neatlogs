@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
@@ -22,10 +23,12 @@ except ImportError:  # OpenTelemetry 1.35-1.38 compatibility
         LogExportResult as LogRecordExportResult,
     )
 
+from .code_location import FILE_REVISION, confirm_source_files, without_absolute_paths
 from .delivery import DeliveryDiagnostics
 from .media import PendingMediaStore, sanitize_media_attributes, sanitize_media_payload
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
 from .upload_authority import MediaExportReceipt, UploadAuthority, UploadError
+from .vcs import REVISION, CommitIdentity, without_repository_credentials
 
 logger = logging.getLogger(__name__)
 _MAX_MEDIA_REWRITE_DEPTH = 64
@@ -404,6 +407,16 @@ class _MediaResolver:
         return replacements, failures
 
 
+def _safe_resource(resource: Resource) -> Resource:
+    attributes = without_absolute_paths(dict(resource.attributes))
+    attributes.pop(FILE_REVISION, None)  # only means something next to a span's path
+    if len(attributes) == len(resource.attributes) and all(
+        resource.attributes[key] == value for key, value in attributes.items()
+    ):
+        return resource
+    return Resource(attributes, resource.schema_url)
+
+
 class TypedMediaSpanExporter(SpanExporter):
     """Sanitize and resolve media only after the outer mask has run."""
 
@@ -413,9 +426,13 @@ class TypedMediaSpanExporter(SpanExporter):
         authority: UploadAuthority | None,
         store: PendingMediaStore | None,
         diagnostics: DeliveryDiagnostics | None = None,
+        commit_identity: CommitIdentity | None = None,
     ) -> None:
         self._inner = inner
         self._store = store
+        # Applied here as well as at setup: a caller-owned provider keeps its own
+        # resource on tracers it created earlier.
+        self._commit_identity = commit_identity or CommitIdentity(env={})
         self._resolver = (
             _MediaResolver(authority, store, diagnostics, "span")
             if authority is not None and authority.available and store is not None
@@ -450,15 +467,24 @@ class TypedMediaSpanExporter(SpanExporter):
         replacements, failures = (
             self._resolver.resolve(candidates) if self._resolver is not None else ({}, {})
         )
+        final = []
+        for span, attributes, _ in sanitized:
+            resource = _safe_resource(self._commit_identity.apply(span.resource))
+            attributes = _replace_attributes(attributes, replacements, failures)
+            attributes = without_absolute_paths(without_repository_credentials(attributes))
+            final.append((attributes, resource))
+        confirm_source_files(
+            (attributes, resource.attributes.get(REVISION)) for attributes, resource in final
+        )
         prepared: list[ReadableSpan] = []
-        for span, attributes, events in sanitized:
+        for (span, _, events), (attributes, resource) in zip(sanitized, final):
             prepared.append(
                 ReadableSpan(
                     name=span.name,
                     context=span.context,
                     parent=span.parent,
-                    resource=span.resource,
-                    attributes=_replace_attributes(attributes, replacements, failures),
+                    resource=resource,
+                    attributes=attributes,
                     events=[
                         Event(
                             event.name,
@@ -534,7 +560,9 @@ class TypedMediaLogExporter(LogRecordExporter):
             clone = copy.copy(item)
             clone_record = copy.copy(record)
             clone_record.body = _replace(body, replacements, failures)
-            clone_record.attributes = _replace_attributes(attributes, replacements, failures)
+            clone_record.attributes = without_absolute_paths(
+                _replace_attributes(attributes, replacements, failures)
+            )
             object.__setattr__(clone, "log_record", clone_record)
             prepared.append(clone)
         result = self._inner.export(prepared)

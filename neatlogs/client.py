@@ -154,7 +154,14 @@ class Client:
         }
         if tags:
             resource_attrs["neatlogs.tags"] = ",".join(tags)
-        resource = Resource.create(resource_attrs)
+        from .core.backtracking import resolve_provenance
+        from .core.code_location import application_source_file
+        from .core.vcs import CommitIdentity
+
+        resolved_env, resolved_rel = resolve_provenance(environment, release)
+        commit_identity = CommitIdentity(resolved_rel, source_file=application_source_file())
+        base_resource = Resource.create(resource_attrs)
+        resource = commit_identity.apply(base_resource)
 
         self.tracer_provider = tracer_provider or TracerProvider(
             resource=resource,
@@ -163,16 +170,16 @@ class Client:
         )
         if tracer_provider is not None:
             try:
-                self.tracer_provider._resource = self.tracer_provider.resource.merge(resource)
+                self.tracer_provider._resource = commit_identity.apply(
+                    self.tracer_provider.resource.merge(base_resource)
+                )
             except Exception:
                 pass
 
         ensure_provider_preprocessor(self.tracer_provider)
 
-        from .core.backtracking import resolve_provenance
-
-        resolved_env, resolved_rel = resolve_provenance(environment, release)
         self._span_processor = NeatlogsSpanProcessor(
+            commit_identity=commit_identity,
             mask=mask,
             emit_completion_markers=False,
             # A private provider is an isolated project pipeline. A caller-owned
@@ -209,6 +216,7 @@ class Client:
                 self._upload_authority,
                 self._media_store,
                 diagnostics=self._delivery_diagnostics,
+                commit_identity=commit_identity,
             )
             completion_processor = CompletionMarkerSpanProcessor(
                 self._span_processor,

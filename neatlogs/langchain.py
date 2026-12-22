@@ -225,6 +225,7 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         self._auto_roots: Dict[UUID, Any] = {}
         self._workflow_name = workflow_name
         self._lost_config_forwarder = _LostConfigForwarder(self)
+        self._outer_forwarders: Dict[UUID, Any] = {}
         _register_lost_config_hook()
 
     @contextmanager
@@ -628,13 +629,19 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         span_ctx = _span_in_ctx(span, ctx)
         self._contexts[run_id] = span_ctx
         self._active_chains.set((*self._active_chains.get(), run_id))
-        _active_forwarder.set(self._lost_config_forwarder)
+        # Only LangGraph nodes: they end before control returns to the caller. A streamed chain
+        # shares the caller's context, so it would claim the caller's own later calls.
+        if langgraph_node and _active_forwarder.get() is not self._lost_config_forwarder:
+            self._outer_forwarders[run_id] = _active_forwarder.get()
+            _active_forwarder.set(self._lost_config_forwarder)
 
     def _detach_ctx(self, run_id: UUID) -> None:
         """Remove task-local ancestry without resetting cross-context tokens."""
         self._active_chains.set(tuple(run for run in self._active_chains.get() if run != run_id))
-        if not self._active_chains.get() and _active_forwarder.get() is self._lost_config_forwarder:
-            _active_forwarder.set(None)
+        if run_id in self._outer_forwarders:
+            outer = self._outer_forwarders.pop(run_id)
+            if _active_forwarder.get() is self._lost_config_forwarder:
+                _active_forwarder.set(outer)
 
     def _has_live_chain(self) -> bool:
         return any(run_id in self._contexts for run_id in self._active_chains.get())

@@ -167,6 +167,25 @@ def _normalize_token_usage(usage: Any) -> Dict[str, Any]:
     ):
         normalized["reasoning_tokens"] = output_details["reasoning"]
 
+    # Older langchain-openai leaves these only in OpenAI's own nested usage.
+    for target, field, containers in (
+        (
+            "cache_read_input_tokens",
+            "cached_tokens",
+            ("prompt_tokens_details", "input_tokens_details"),
+        ),
+        (
+            "reasoning_tokens",
+            "reasoning_tokens",
+            ("completion_tokens_details", "output_tokens_details"),
+        ),
+    ):
+        for container in containers:
+            details = usage.get(container)
+            if target not in normalized and isinstance(details, dict):
+                if details.get(field) is not None:
+                    normalized[target] = details[field]
+
     return normalized
 
 

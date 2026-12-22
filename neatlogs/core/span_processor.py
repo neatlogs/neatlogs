@@ -103,6 +103,11 @@ _live_roots: Dict[int, Span] = {}
 _live_roots_lock = threading.Lock()
 
 
+def _is_local_root(span: Any) -> bool:
+    """The first span this service records: no parent, or a parent in another service."""
+    return span.parent is None or bool(getattr(span.parent, "is_remote", False))
+
+
 def live_trace_root(trace_id: int) -> Optional[Span]:
     with _live_roots_lock:
         return _live_roots.get(trace_id)
@@ -211,9 +216,6 @@ class NeatlogsSpanProcessor(SpanProcessor):
                 self._processed_log_file_handle = None
 
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
-        if span.parent is None:
-            with _live_roots_lock:
-                _live_roots[span.get_span_context().trace_id] = span
         if self._closed:
             return
         start_time = time.perf_counter()
@@ -238,6 +240,9 @@ class NeatlogsSpanProcessor(SpanProcessor):
                     or parent_id in self._active_spans
                 )
                 if owned and not is_completion_marker:
+                    if _is_local_root(span):
+                        with _live_roots_lock:
+                            _live_roots.setdefault(span.context.trace_id, span)
                     from ..replay.session import stamp_replay_span
 
                     stamp_replay_span(span)
@@ -357,7 +362,7 @@ class NeatlogsSpanProcessor(SpanProcessor):
             self.perf_stats["on_start_time"] += time.perf_counter() - start_time
 
     def on_end(self, span: ReadableSpan) -> None:
-        if span.parent is None:
+        if _is_local_root(span):
             with _live_roots_lock:
                 root = _live_roots.get(span.context.trace_id)
                 if root is not None and root.get_span_context().span_id == span.context.span_id:

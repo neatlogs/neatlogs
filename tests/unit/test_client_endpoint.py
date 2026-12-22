@@ -8,7 +8,11 @@ import neatlogs.client as client_module
     [
         (None, None, client_module.DEFAULT_INGEST_ENDPOINT),
         (None, "https://dev.example.test", "https://dev.example.test"),
-        ("https://explicit.example.test", "https://dev.example.test", "https://explicit.example.test"),
+        (
+            "https://explicit.example.test",
+            "https://dev.example.test",
+            "https://explicit.example.test",
+        ),
     ],
 )
 def test_client_resolves_its_endpoint_like_init(monkeypatch, explicit, env, chosen):

@@ -897,6 +897,22 @@ def _register_lost_config_hook() -> None:
     _lost_config_hook_registered = True
 
 
+def current_node_span() -> Optional[Any]:
+    """The span of the LangGraph node this code runs in, when the handler traces it."""
+    forwarder = _active_forwarder.get()
+    if forwarder is None:
+        return None
+    handler = forwarder._handler
+    return next(
+        (
+            handler._spans[run]
+            for run in reversed(handler._active_chains.get())
+            if run in handler._spans
+        ),
+        None,
+    )
+
+
 class _LostConfigForwarder(AsyncCallbackHandler, BaseCallbackHandler):
     run_inline = True
 

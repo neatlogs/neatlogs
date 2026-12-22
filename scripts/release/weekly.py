@@ -104,11 +104,12 @@ def plan(apply: bool) -> dict:
         # A tagged version that never reached PyPI is retried from its tag.
         commit = release_commit(current) or head
     elif missing:
-        # PyPI lists a version as soon as its first file arrives.
-        target, bump, description = current, False, f"PyPI is missing {', '.join(sorted(missing))}"
-        commit = release_commit(current)
-        if not commit:
-            raise ValueError(f"PyPI has only part of {current}, and it has no tag to finish it from")
+        # PyPI lists a version as soon as its first file arrives. Rebuilding here
+        # would give different files, so only the run that tested them can finish.
+        raise ValueError(
+            f"PyPI has only part of {current} (no {', '.join(sorted(missing))}). Rerun the failed jobs "
+            f"of the run that published it, or merge a new version"
+        )
     else:
         source, description = baseline(published, uploaded)
         diff = git("diff", "--quiet", source, "HEAD", "--", *RELEASE_PATHS, check=False)

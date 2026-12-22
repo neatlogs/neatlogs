@@ -170,7 +170,8 @@ jobs:
           name: python-distributions
           path: dist/
           if-no-files-found: error
-          retention-days: 7
+          # As long as GitHub lets the publish job be rerun.
+          retention-days: 30
 
   tag:
     name: Tag the released source
@@ -236,16 +237,20 @@ jobs:
           cd dist
           test "$(ls | wc -l)" -eq 2
           sha256sum --check --strict <<<"$CHECKSUMS"
-          # An upload can stop halfway, and PyPI never accepts the same file twice.
+          # An upload can stop halfway. Rerunning this job then finishes it with
+          # the same tested files, unless PyPI has something else in their place.
           status=$(curl --silent --show-error --retry 3 --max-time 15 --output "$RUNNER_TEMP/pypi.json" \
             --write-out '%{http_code}' "https://pypi.org/pypi/neatlogs/${RELEASE_VERSION}/json")
           case "$status" in
-            200) jq -r '.urls[].filename' "$RUNNER_TEMP/pypi.json" ;;
+            200) jq -r '.urls[] | "\(.digests.sha256)  \(.filename)"' "$RUNNER_TEMP/pypi.json" ;;
             404) ;;
             *) echo "PyPI returned HTTP ${status}" >&2; exit 1 ;;
-          esac | while read -r file; do
-            echo "PyPI already has $file"
-            rm -f -- "$file"
+          esac | while read -r published; do
+            grep --quiet --line-regexp --fixed-strings -- "$published" <<<"$CHECKSUMS" || {
+              echo "::error::PyPI has a file that was not built and tested here: ${published}" >&2; exit 1;
+            }
+            echo "PyPI already has ${published}"
+            rm -- "${published#*  }"
           done
           echo "files=$(ls | wc -l)" | tee -a "$GITHUB_OUTPUT"
 
@@ -258,23 +263,24 @@ jobs:
           # PyPI trusted publishing for the `pypi` environment instead.
           password: ${{ secrets.PYPI_API_TOKEN }}
 
-      - name: Verify that PyPI has both distributions
+      - name: Verify that PyPI has exactly the tested files
         env:
+          CHECKSUMS: ${{ needs.build.outputs.checksums }}
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6; do
-            if curl --fail --silent --show-error --max-time 15 "https://pypi.org/pypi/neatlogs/${RELEASE_VERSION}/json" |
-              jq --exit-status --arg version "$RELEASE_VERSION" '
-                .info.version == $version and
-                ([.urls[].packagetype] | sort) == ["bdist_wheel", "sdist"]' >/dev/null
-            then
+            published=$(curl --fail --silent --show-error --max-time 15 "https://pypi.org/pypi/neatlogs/${RELEASE_VERSION}/json" |
+              jq -r '.urls[] | "\(.digests.sha256)  \(.filename)"') || published=''
+            if [[ "$(sort <<<"$published")" == "$(sort <<<"$CHECKSUMS")" ]]; then
+              echo "Published neatlogs ${RELEASE_VERSION}"
               exit 0
             fi
             sleep 10
           done
-          echo "PyPI does not have both distributions of neatlogs ${RELEASE_VERSION}; rerun this workflow to finish" >&2
+          echo "::error::PyPI does not have exactly the tested files of neatlogs ${RELEASE_VERSION}. It has:" >&2
+          echo "${published:-nothing}" >&2
           exit 1
 
   notify:

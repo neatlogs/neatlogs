@@ -110,19 +110,18 @@ def test_a_retry_uses_the_tagged_commit_after_main_moves(repo):
 
 
 @pytest.mark.parametrize("uploaded", BOTH)
-def test_a_half_finished_upload_is_retried_from_its_tag(repo, uploaded):
-    released = repo.release_commit("1.0.1")
+def test_a_half_finished_upload_is_never_rebuilt(repo, uploaded):
+    repo.release_commit("1.0.1")
     repo.tag("v1.0.1")
     repo.change_code("later work")
-    plan = repo.plan("1.0.1", files=[uploaded])
-    assert plan["action"] == "publish"
-    assert (plan["version"], plan["bump"], plan["source"]) == ("1.0.1", False, released)
+    with pytest.raises(ValueError, match="Rerun the failed jobs"):
+        repo.plan("1.0.1", files=[uploaded])
 
 
-def test_a_half_finished_upload_without_a_tag_is_an_error(repo):
-    repo.release_commit("1.0.1")
-    with pytest.raises(ValueError, match="no tag to finish it from"):
-        repo.plan("1.0.1", files=["sdist"])
+def test_a_new_version_can_replace_a_half_finished_one(repo):
+    merged = repo.release_commit("1.0.2")
+    plan = repo.plan("1.0.1", files=["sdist"])
+    assert (plan["version"], plan["bump"], plan["source"]) == ("1.0.2", False, merged)
 
 
 def test_tags_the_given_commit_even_when_main_has_moved(repo):

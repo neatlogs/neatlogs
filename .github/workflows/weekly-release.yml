@@ -32,7 +32,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       published: ${{ steps.plan.outputs.published }}
       bump: ${{ steps.plan.outputs.bump }}
-      retry_tag: ${{ steps.plan.outputs.retry_tag }}
+      source: ${{ steps.plan.outputs.source }}
     steps:
       # actions/checkout v4.4.0
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/release/weekly.py | tee "$RUNNER_TEMP/release-plan.json"
-          for field in action version published bump retry_tag; do
+          for field in action version published bump source; do
             echo "$field=$(jq -r ".$field // empty" "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
           done
 
@@ -112,12 +112,14 @@ jobs:
     if: needs.plan.outputs.action == 'publish' && needs.plan.outputs.bump != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       # actions/checkout v4.4.0
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          # An unpublished tagged release is retried from its exact source.
-          ref: ${{ needs.plan.outputs.retry_tag || github.sha }}
+          # The merged commit, or the tagged one when an earlier release is retried.
+          ref: ${{ needs.plan.outputs.source }}
           persist-credentials: false
 
       # actions/setup-python v5.6.0
@@ -146,6 +148,21 @@ jobs:
             (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/neatlogs-$kind/bin/python" "$GITHUB_WORKSPACE/tests/release/wheel_smoke.py")
           done
 
+      - name: Record what was built
+        id: checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.source }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
+          cd dist
+          # Fails unless these two files, for this version, are all there is.
+          sums=$(sha256sum "neatlogs-${RELEASE_VERSION}-py3-none-any.whl" "neatlogs-${RELEASE_VERSION}.tar.gz")
+          test "$(ls | wc -l)" -eq 2
+          { echo 'checksums<<EOF'; echo "$sums"; echo EOF; } | tee -a "$GITHUB_OUTPUT"
+
       - name: Hand the tested distributions to the publish job
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -165,7 +182,6 @@ jobs:
       # actions/checkout v4.4.0
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ needs.plan.outputs.retry_tag || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -178,29 +194,22 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      - name: Tag the exact release source
+      - name: Tag the commit that was built
         shell: bash
         env:
           RELEASE_TOKEN: ${{ steps.release-token.outputs.token }}
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.source }}
         run: |
           set -euo pipefail
           git config user.name 'neatlogs-release[bot]'
           git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
           git remote set-url origin "https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          tag="v${RELEASE_VERSION}"
-          if git rev-parse --verify "refs/tags/${tag}^{commit}" >/dev/null 2>&1; then
-            test "$(git rev-list -n 1 "$tag")" = "$(git rev-parse HEAD)" || {
-              echo "Existing ${tag} points to another commit" >&2; exit 1;
-            }
-          else
-            git tag -a "$tag" -m "Release ${RELEASE_VERSION}"
-          fi
-          git push origin "refs/tags/${tag}"
+          scripts/release/tag-release.sh "v${RELEASE_VERSION}" "$RELEASE_SOURCE" "Release ${RELEASE_VERSION}"
 
   publish:
     name: Publish to PyPI
-    needs: [plan, tag]
+    needs: [plan, build, tag]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -216,7 +225,32 @@ jobs:
           name: python-distributions
           path: dist
 
+      - name: Keep only the tested files that PyPI does not have yet
+        id: upload
+        shell: bash
+        env:
+          CHECKSUMS: ${{ needs.build.outputs.checksums }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(ls | wc -l)" -eq 2
+          sha256sum --check --strict <<<"$CHECKSUMS"
+          # An upload can stop halfway, and PyPI never accepts the same file twice.
+          status=$(curl --silent --show-error --retry 3 --max-time 15 --output "$RUNNER_TEMP/pypi.json" \
+            --write-out '%{http_code}' "https://pypi.org/pypi/neatlogs/${RELEASE_VERSION}/json")
+          case "$status" in
+            200) jq -r '.urls[].filename' "$RUNNER_TEMP/pypi.json" ;;
+            404) ;;
+            *) echo "PyPI returned HTTP ${status}" >&2; exit 1 ;;
+          esac | while read -r file; do
+            echo "PyPI already has $file"
+            rm -f -- "$file"
+          done
+          echo "files=$(ls | wc -l)" | tee -a "$GITHUB_OUTPUT"
+
       - name: Publish to PyPI
+        if: steps.upload.outputs.files != '0'
         # pypa/gh-action-pypi-publish v1.14.2
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33
         with:
@@ -224,25 +258,23 @@ jobs:
           # PyPI trusted publishing for the `pypi` environment instead.
           password: ${{ secrets.PYPI_API_TOKEN }}
 
-      - name: Verify the published version
+      - name: Verify that PyPI has both distributions
         env:
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6; do
-            if python3 - "$RELEASE_VERSION" <<'PY'
-          import json, sys, urllib.request
-          with urllib.request.urlopen(f'https://pypi.org/pypi/neatlogs/{sys.argv[1]}/json', timeout=15) as response:
-              data = json.load(response)
-          assert data['info']['version'] == sys.argv[1]
-          PY
+            if curl --fail --silent --show-error --max-time 15 "https://pypi.org/pypi/neatlogs/${RELEASE_VERSION}/json" |
+              jq --exit-status --arg version "$RELEASE_VERSION" '
+                .info.version == $version and
+                ([.urls[].packagetype] | sort) == ["bdist_wheel", "sdist"]' >/dev/null
             then
               exit 0
             fi
             sleep 10
           done
-          echo "PyPI did not report neatlogs ${RELEASE_VERSION}" >&2
+          echo "PyPI does not have both distributions of neatlogs ${RELEASE_VERSION}; rerun this workflow to finish" >&2
           exit 1
 
   notify:

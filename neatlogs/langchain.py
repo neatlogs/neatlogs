@@ -574,7 +574,7 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
     ) -> None:
         tracer = get_tracer()
         serialized = serialized or {}
-        name = serialized.get("id", [""])[-1] if serialized.get("id") else "chain"
+        class_name = serialized.get("id", [""])[-1] if serialized.get("id") else None
 
         # Collapse LangGraph/LangChain plumbing chains. A single node fires several
         # nested on_chain_start events: the real node boundary (tagged "graph:step:N")
@@ -597,8 +597,16 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         # every node is a generic "langchain.chain.chain". Use the bare node name as
         # the span name (what users expect to see) and stamp neatlogs.langgraph.node
         # (the attribute the backend reads).
+        # Otherwise use the run name LangChain passes (run_name, or a graph's compile(name=...),
+        # "LangGraph" by default): LangGraph 1.x sends no serialized class at all.
         langgraph_node = (metadata or {}).get("langgraph_node")
-        span_name = langgraph_node if langgraph_node else f"langchain.chain.{name}"
+        run_name = kwargs.get("name")
+        if langgraph_node:
+            span_name = langgraph_node
+        elif run_name and run_name != class_name:
+            span_name = run_name
+        else:
+            span_name = f"langchain.chain.{class_name or 'chain'}"
 
         ctx = self._start_ctx(parent_run_id, run_id, "chain")
 
@@ -858,7 +866,6 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         self._end_auto_root(run_id)
 
 
-
 # A LangChain call made inside a traced run can arrive without the run's
 # config, for example a model call inside an async node on Python < 3.11, where
 # LangChain cannot pass the config into the node. LangChain adds the forwarder
@@ -918,5 +925,9 @@ def _forward(name: str):
     return forward
 
 
-for _event in [name for name, value in vars(NeatlogsCallbackHandler).items() if name.startswith("on_") and callable(value)]:
+for _event in [
+    name
+    for name, value in vars(NeatlogsCallbackHandler).items()
+    if name.startswith("on_") and callable(value)
+]:
     setattr(_LostConfigForwarder, _event, _forward(_event))

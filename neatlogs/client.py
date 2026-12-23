@@ -89,7 +89,7 @@ class Client:
         *,
         api_key: str,
         workflow_name: str,
-        endpoint: str = DEFAULT_INGEST_ENDPOINT,
+        endpoint: str | None = None,
         tags: list[str] | None = None,
         capture_logs: bool = False,
         batch_size: int = 100,
@@ -124,6 +124,12 @@ class Client:
             raise NeatlogsConfigurationError(
                 "tracer_provider must be private and must not be the process-global provider"
             )
+        # Explicit endpoint wins, then NEATLOGS_ENDPOINT, then production, as in init().
+        endpoint = (
+            (endpoint or "").strip()
+            or (os.environ.get("NEATLOGS_ENDPOINT") or "").strip()
+            or DEFAULT_INGEST_ENDPOINT
+        )
         traces_endpoint = _normalize_traces_endpoint(endpoint)
         parsed = urlparse(traces_endpoint)
         base_url = f"{parsed.scheme}://{parsed.netloc}"

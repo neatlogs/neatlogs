@@ -10,6 +10,7 @@ Works with LangChain, LangGraph, and any framework using LangChain callbacks
 (e.g., Deep Agents).
 """
 
+import inspect
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, Optional
@@ -166,6 +167,25 @@ def _normalize_token_usage(usage: Any) -> Dict[str, Any]:
     ):
         normalized["reasoning_tokens"] = output_details["reasoning"]
 
+    # Older langchain-openai leaves these only in OpenAI's own nested usage.
+    for target, field, containers in (
+        (
+            "cache_read_input_tokens",
+            "cached_tokens",
+            ("prompt_tokens_details", "input_tokens_details"),
+        ),
+        (
+            "reasoning_tokens",
+            "reasoning_tokens",
+            ("completion_tokens_details", "output_tokens_details"),
+        ),
+    ):
+        for container in containers:
+            details = usage.get(container)
+            if target not in normalized and isinstance(details, dict):
+                if details.get(field) is not None:
+                    normalized[target] = details[field]
+
     return normalized
 
 
@@ -223,6 +243,14 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         # Auto-root spans keyed by the run_id of the child that triggered them.
         self._auto_roots: Dict[UUID, Any] = {}
         self._workflow_name = workflow_name
+        self._lost_config_forwarder = _LostConfigForwarder(self)
+        self._outer_forwarders: Dict[UUID, Any] = {}
+        # The LangGraph node this context runs in. A detached task keeps the node it was started from.
+        self._current_node: ContextVar[Optional[UUID]] = ContextVar(
+            "neatlogs_langchain_current_node", default=None
+        )
+        self._outer_nodes: Dict[UUID, Optional[UUID]] = {}
+        _register_lost_config_hook()
 
     @contextmanager
     def trace_context(self) -> Iterator[None]:
@@ -571,7 +599,7 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
     ) -> None:
         tracer = get_tracer()
         serialized = serialized or {}
-        name = serialized.get("id", [""])[-1] if serialized.get("id") else "chain"
+        class_name = serialized.get("id", [""])[-1] if serialized.get("id") else None
 
         # Collapse LangGraph/LangChain plumbing chains. A single node fires several
         # nested on_chain_start events: the real node boundary (tagged "graph:step:N")
@@ -594,8 +622,16 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         # every node is a generic "langchain.chain.chain". Use the bare node name as
         # the span name (what users expect to see) and stamp neatlogs.langgraph.node
         # (the attribute the backend reads).
+        # Otherwise use the run name LangChain passes (run_name, or a graph's compile(name=...),
+        # "LangGraph" by default): LangGraph 1.x sends no serialized class at all.
         langgraph_node = (metadata or {}).get("langgraph_node")
-        span_name = langgraph_node if langgraph_node else f"langchain.chain.{name}"
+        run_name = kwargs.get("name")
+        if langgraph_node:
+            span_name = langgraph_node
+        elif run_name and run_name != class_name:
+            span_name = run_name
+        else:
+            span_name = f"langchain.chain.{class_name or 'chain'}"
 
         ctx = self._start_ctx(parent_run_id, run_id, "chain")
 
@@ -617,10 +653,34 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         span_ctx = _span_in_ctx(span, ctx)
         self._contexts[run_id] = span_ctx
         self._active_chains.set((*self._active_chains.get(), run_id))
+        # Only LangGraph nodes: they end before control returns to the caller. A streamed chain
+        # shares the caller's context, so it would claim the caller's own later calls.
+        if langgraph_node and _active_forwarder.get() is not self._lost_config_forwarder:
+            self._outer_forwarders[run_id] = _active_forwarder.get()
+            _active_forwarder.set(self._lost_config_forwarder)
+        # Chains inside a node carry its name too; only the "graph:step:N" run is the node itself.
+        if langgraph_node and (
+            self._current_node.get() is None
+            or any(str(t).startswith("graph:step:") for t in tag_list)
+        ):
+            self._outer_nodes[run_id] = self._current_node.get()
+            self._current_node.set(run_id)
 
     def _detach_ctx(self, run_id: UUID) -> None:
         """Remove task-local ancestry without resetting cross-context tokens."""
         self._active_chains.set(tuple(run for run in self._active_chains.get() if run != run_id))
+        if run_id in self._outer_forwarders:
+            outer = self._outer_forwarders.pop(run_id)
+            if _active_forwarder.get() is self._lost_config_forwarder:
+                _active_forwarder.set(outer)
+
+        if run_id in self._outer_nodes:
+            outer_node = self._outer_nodes.pop(run_id)
+            if self._current_node.get() == run_id:
+                self._current_node.set(outer_node)
+
+    def _in_live_node(self) -> bool:
+        return self._current_node.get() in self._contexts
 
     async def on_chain_end(
         self,
@@ -847,3 +907,86 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         span.record_exception(error)
         span.end()
         self._end_auto_root(run_id)
+
+
+# A LangChain call made inside a traced run can arrive without the run's
+# config, for example a model call inside an async node on Python < 3.11, where
+# LangChain cannot pass the config into the node. LangChain adds the forwarder
+# held here to every call it configures, and the forwarder passes such a call to
+# the handler of the run it is inside. Calls the handler already receives, and
+# calls outside any live run, are left alone.
+_active_forwarder: ContextVar[Optional["_LostConfigForwarder"]] = ContextVar(
+    "neatlogs_langchain_lost_config_forwarder", default=None
+)
+_lost_config_hook_registered = False
+
+
+def _register_lost_config_hook() -> None:
+    global _lost_config_hook_registered
+    if _lost_config_hook_registered:
+        return
+    try:
+        from langchain_core.tracers.context import register_configure_hook
+    except Exception:
+        return
+    register_configure_hook(_active_forwarder, inheritable=True)
+    _lost_config_hook_registered = True
+
+
+def current_node_span() -> Optional[Any]:
+    """The span of the LangGraph node this code runs in, when the handler traces it.
+
+    None once that node has ended, also in a task it left running: the graph's trace is not its own.
+    """
+    forwarder = _active_forwarder.get()
+    if forwarder is None:
+        return None
+    handler = forwarder._handler
+    return handler._spans.get(handler._current_node.get())
+
+
+class _LostConfigForwarder(AsyncCallbackHandler, BaseCallbackHandler):
+    run_inline = True
+
+    def __init__(self, handler: "NeatlogsCallbackHandler"):
+        super().__init__()
+        self._handler = handler
+        self._forwarded: set = set()
+
+    def _claim(self, run_id: Any, parent_run_id: Any) -> bool:
+        if run_id is None or run_id in self._handler._spans:
+            return False
+        # A task that outlives its node makes calls of its own, even while the graph still runs.
+        # Steps of a call claimed before the node ended still belong to that call.
+        if not self._handler._in_live_node() and parent_run_id not in self._forwarded:
+            return False
+        self._forwarded.add(run_id)
+        return True
+
+
+def _forward(name: str):
+    starts = name.endswith("_start")
+    finishes = name.endswith("_end") or name.endswith("_error")
+
+    async def forward(self: _LostConfigForwarder, *args: Any, **kwargs: Any) -> Any:
+        run_id = kwargs.get("run_id")
+        if starts:
+            if not self._claim(run_id, kwargs.get("parent_run_id")):
+                return None
+        elif run_id not in self._forwarded:
+            return None
+        elif finishes:
+            self._forwarded.discard(run_id)
+        result = getattr(self._handler, name)(*args, **kwargs)
+        return await result if inspect.isawaitable(result) else result
+
+    forward.__name__ = name
+    return forward
+
+
+for _event in [
+    name
+    for name, value in vars(NeatlogsCallbackHandler).items()
+    if name.startswith("on_") and callable(value)
+]:
+    setattr(_LostConfigForwarder, _event, _forward(_event))

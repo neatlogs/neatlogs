@@ -28,12 +28,13 @@ def _stamp_root(key: str, value: Any, label: str) -> None:
         span = _current_span()
         if span is None:
             return
+        from .._wrap_utils import bound_text, get_neatlogs_provider, serialize
         from .span_processor import live_trace_root
 
-        root = live_trace_root(span.get_span_context().trace_id) or span
-        if not root.is_recording():
+        # Only the active Client's (or init's) own trace: another project must never receive this.
+        root = live_trace_root(span, get_neatlogs_provider())
+        if root is None or not root.is_recording():
             return
-        from .._wrap_utils import bound_text, serialize
         from .media import sanitize_media_payload
 
         text = sanitize_media_payload(value) if isinstance(value, str) else None

@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 from uuid import uuid4
 
@@ -114,3 +115,55 @@ async def test_an_inner_handler_hands_recording_back_to_the_outer_one(
     by_id = {span.context.span_id: span for span in spans}
     models = [span for span in spans if span.attributes.get("neatlogs.span.kind") == "llm"]
     assert [by_id[span.parent.span_id].name for span in models] == ["outer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claimed_first", [False, True])
+async def test_a_task_that_outlives_its_node_is_not_recorded_while_the_graph_runs(
+    monkeypatch, tracer_provider, in_memory_span_exporter, claimed_first
+):
+    graph = pytest.importorskip("langgraph.graph")
+    handler = _integration(monkeypatch, tracer_provider).NeatlogsCallbackHandler()
+    node_ended, detached_done = asyncio.Event(), asyncio.Event()
+    tasks = []
+
+    async def slow(_):
+        await node_ended.wait()
+        return "settled"
+
+    async def detached():
+        # A call that began inside the node may settle after it; a new one is not the graph's.
+        if claimed_first:
+            await RunnableLambda(slow).with_config(run_name="claimed").ainvoke("x")
+        else:
+            await node_ended.wait()
+        await _model().ainvoke("a new call, after the node ended")
+        detached_done.set()
+
+    async def first(state):
+        tasks.append(asyncio.create_task(detached()))
+        await asyncio.sleep(0.01)
+        return state
+
+    async def second(state):
+        node_ended.set()
+        await detached_done.wait()
+        await _model().ainvoke("a call inside the second node")
+        return state
+
+    builder = graph.StateGraph(dict)
+    builder.add_node("first", first)
+    builder.add_node("second", second)
+    builder.add_edge(graph.START, "first")
+    builder.add_edge("first", "second")
+    builder.add_edge("second", graph.END)
+    await builder.compile().ainvoke({}, config={"callbacks": [handler]})
+    await asyncio.gather(*tasks)
+
+    spans = in_memory_span_exporter.get_finished_spans()
+    by_id = {span.context.span_id: span for span in spans}
+    models = [span for span in spans if span.attributes.get("neatlogs.span.kind") == "llm"]
+    assert [by_id[span.parent.span_id].name for span in models] == ["second"]
+    claimed = [span for span in spans if span.name == "claimed"]
+    assert [by_id[span.parent.span_id].name for span in claimed] == ["first"] * claimed_first
+    assert not handler._spans

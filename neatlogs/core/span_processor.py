@@ -99,20 +99,27 @@ def is_http_span(span) -> bool:
         return False
 
 
-# Live trace roots by trace ID, so set_trace_input() and set_trace_output() can
-# reach the root of the current trace whichever API opened it.
-_live_roots: Dict[int, Span] = {}
-_live_roots_lock = threading.Lock()
-
-
 def _is_local_root(span: Any) -> bool:
     """The first span this service records: no parent, or a parent in another service."""
     return span.parent is None or bool(getattr(span.parent, "is_remote", False))
 
 
-def live_trace_root(trace_id: int) -> Optional[Span]:
-    with _live_roots_lock:
-        return _live_roots.get(trace_id)
+def live_trace_root(span: Any, provider: Any) -> Optional[Span]:
+    """The live root this service opened above ``span``, if ``provider`` records that span.
+
+    Found through the span's own parents, never by trace ID: requests from another service can
+    share one trace ID while having separate roots here, even in different Clients.
+    """
+    processors = getattr(getattr(provider, "_active_span_processor", None), "_span_processors", ())
+    neatlogs_processors = [p for p in processors if isinstance(p, NeatlogsSpanProcessor)]
+    span_id = span.get_span_context().span_id
+    for processor in neatlogs_processors:
+        root = processor.local_root(span_id)
+        if root is not None:
+            return root
+    # A wrapper-only setup has no Neatlogs processor to ask; its spans are their own root.
+    owned = getattr(span, "resource", None) is getattr(provider, "resource", provider)
+    return span if owned and not neatlogs_processors else None
 
 
 # Spans from these scopes record their own location (definition or call site).
@@ -201,6 +208,9 @@ class NeatlogsSpanProcessor(SpanProcessor):
         self._closing_reason: Optional[str] = None
         self._closed = False
         self._completion_eligible_roots: set[int] = set()
+        # The live local root above each span, by span ID, dropped when that root ends.
+        self._local_roots: Dict[int, Span] = {}
+        self._root_members: Dict[int, List[int]] = {}
         self._completion_coordination_enabled = False
 
     def _init_processor(self) -> None:
@@ -249,6 +259,20 @@ class NeatlogsSpanProcessor(SpanProcessor):
             except Exception:
                 self._processed_log_file_handle = None
 
+    def _record_local_root(self, span: Span) -> None:
+        """Call with ``_active_spans_lock`` held."""
+        span_id = span.context.span_id
+        root = None if _is_local_root(span) else self._local_roots.get(span.parent.span_id)
+        if root is None:
+            root = span
+            self._root_members[span_id] = []
+        self._local_roots[span_id] = root
+        self._root_members[root.context.span_id].append(span_id)
+
+    def local_root(self, span_id: int) -> Optional[Span]:
+        with self._active_spans_lock:
+            return self._local_roots.get(span_id)
+
     def on_start(self, span: Span, parent_context: Optional[Context] = None) -> None:
         if self._closed:
             return
@@ -274,9 +298,7 @@ class NeatlogsSpanProcessor(SpanProcessor):
                     or parent_id in self._active_spans
                 )
                 if owned and not is_completion_marker:
-                    if _is_local_root(span):
-                        with _live_roots_lock:
-                            _live_roots.setdefault(span.context.trace_id, span)
+                    self._record_local_root(span)
                     from ..replay.session import stamp_replay_span
 
                     stamp_replay_span(span)
@@ -399,13 +421,10 @@ class NeatlogsSpanProcessor(SpanProcessor):
             self.perf_stats["on_start_time"] += time.perf_counter() - start_time
 
     def on_end(self, span: ReadableSpan) -> None:
-        if _is_local_root(span):
-            with _live_roots_lock:
-                root = _live_roots.get(span.context.trace_id)
-                if root is not None and root.get_span_context().span_id == span.context.span_id:
-                    _live_roots.pop(span.context.trace_id, None)
         with self._active_spans_lock:
             self._active_spans.pop(span.context.span_id, None)
+            for member in self._root_members.pop(span.context.span_id, ()):
+                self._local_roots.pop(member, None)
             if span.parent is None and not any(
                 active.context.trace_id == span.context.trace_id
                 for active in self._active_spans.values()

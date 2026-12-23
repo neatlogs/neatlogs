@@ -245,6 +245,11 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         self._workflow_name = workflow_name
         self._lost_config_forwarder = _LostConfigForwarder(self)
         self._outer_forwarders: Dict[UUID, Any] = {}
+        # The LangGraph node this context runs in. A detached task keeps the node it was started from.
+        self._current_node: ContextVar[Optional[UUID]] = ContextVar(
+            "neatlogs_langchain_current_node", default=None
+        )
+        self._outer_nodes: Dict[UUID, Optional[UUID]] = {}
         _register_lost_config_hook()
 
     @contextmanager
@@ -653,6 +658,13 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
         if langgraph_node and _active_forwarder.get() is not self._lost_config_forwarder:
             self._outer_forwarders[run_id] = _active_forwarder.get()
             _active_forwarder.set(self._lost_config_forwarder)
+        # Chains inside a node carry its name too; only the "graph:step:N" run is the node itself.
+        if langgraph_node and (
+            self._current_node.get() is None
+            or any(str(t).startswith("graph:step:") for t in tag_list)
+        ):
+            self._outer_nodes[run_id] = self._current_node.get()
+            self._current_node.set(run_id)
 
     def _detach_ctx(self, run_id: UUID) -> None:
         """Remove task-local ancestry without resetting cross-context tokens."""
@@ -662,8 +674,13 @@ class NeatlogsCallbackHandler(AsyncCallbackHandler, BaseCallbackHandler):
             if _active_forwarder.get() is self._lost_config_forwarder:
                 _active_forwarder.set(outer)
 
-    def _has_live_chain(self) -> bool:
-        return any(run_id in self._contexts for run_id in self._active_chains.get())
+        if run_id in self._outer_nodes:
+            outer_node = self._outer_nodes.pop(run_id)
+            if self._current_node.get() == run_id:
+                self._current_node.set(outer_node)
+
+    def _in_live_node(self) -> bool:
+        return self._current_node.get() in self._contexts
 
     async def on_chain_end(
         self,
@@ -940,8 +957,12 @@ class _LostConfigForwarder(AsyncCallbackHandler, BaseCallbackHandler):
         self._handler = handler
         self._forwarded: set = set()
 
-    def _claim(self, run_id: Any) -> bool:
-        if run_id is None or run_id in self._handler._spans or not self._handler._has_live_chain():
+    def _claim(self, run_id: Any, parent_run_id: Any) -> bool:
+        if run_id is None or run_id in self._handler._spans:
+            return False
+        # A task that outlives its node makes calls of its own, even while the graph still runs.
+        # Steps of a call claimed before the node ended still belong to that call.
+        if not self._handler._in_live_node() and parent_run_id not in self._forwarded:
             return False
         self._forwarded.add(run_id)
         return True
@@ -954,7 +975,7 @@ def _forward(name: str):
     async def forward(self: _LostConfigForwarder, *args: Any, **kwargs: Any) -> Any:
         run_id = kwargs.get("run_id")
         if starts:
-            if not self._claim(run_id):
+            if not self._claim(run_id, kwargs.get("parent_run_id")):
                 return None
         elif run_id not in self._forwarded:
             return None

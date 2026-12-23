@@ -13,6 +13,24 @@ _user_prompt_variables: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "user_prompt.variables", default=None
 )
 
+_PLACEHOLDER_PATTERN = re.compile(r"\{\{([^{}]+)\}\}")
+
+
+def _render_template_string(text: str, variables: Dict[str, Any]) -> str:
+    """Substitute {{variable}} placeholders in a single pass.
+
+    Substituted values are inserted literally: placeholder-shaped text inside
+    a value is never expanded, so rendering does not depend on the order
+    variables were passed in. Placeholders with no matching variable are
+    left unchanged.
+    """
+    return _PLACEHOLDER_PATTERN.sub(
+        lambda match: (
+            str(variables[match.group(1)]) if match.group(1) in variables else match.group(0)
+        ),
+        text,
+    )
+
 
 class PromptContext:
     """Manages system prompt metadata in context for automatic tracing"""

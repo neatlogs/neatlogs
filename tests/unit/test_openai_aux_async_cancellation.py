@@ -61,9 +61,7 @@ async def test_cancelled_aux_call_ends_the_span(span_exporter):
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    spans = [
-        s for s in span_exporter.get_finished_spans() if s.name == "openai.embeddings.create"
-    ]
+    spans = [s for s in span_exporter.get_finished_spans() if s.name == "openai.embeddings.create"]
     assert len(spans) == 1
     assert spans[0].attributes["neatlogs.stream.cancelled"] is True
     assert not [event for event in spans[0].events if event.name == "exception"]
@@ -81,8 +79,6 @@ async def test_a_real_error_is_still_an_error(span_exporter):
     with pytest.raises(ValueError):
         await resource.create(model="text-embedding-3-small")
 
-    spans = [
-        s for s in span_exporter.get_finished_spans() if s.name == "openai.embeddings.create"
-    ]
+    spans = [s for s in span_exporter.get_finished_spans() if s.name == "openai.embeddings.create"]
     assert len(spans) == 1
     assert spans[0].status.status_code.name == "ERROR"

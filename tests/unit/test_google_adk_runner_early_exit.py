@@ -59,7 +59,9 @@ async def test_break_out_of_run_async_is_not_an_error(span_exporter):
     assert first.content.parts[0].text == "one"
     await agen.aclose()
 
-    spans = [s for s in span_exporter.get_finished_spans() if s.name == "google_adk.runner.run_async"]
+    spans = [
+        s for s in span_exporter.get_finished_spans() if s.name == "google_adk.runner.run_async"
+    ]
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code.name != "ERROR"
@@ -76,7 +78,9 @@ async def test_a_real_failure_is_still_an_error(span_exporter):
         async for _ in runner.run_async(user_id="u1", session_id="s1", new_message=None):
             pass
 
-    spans = [s for s in span_exporter.get_finished_spans() if s.name == "google_adk.runner.run_async"]
+    spans = [
+        s for s in span_exporter.get_finished_spans() if s.name == "google_adk.runner.run_async"
+    ]
     assert len(spans) == 1
     span = spans[0]
     assert span.status.status_code.name == "ERROR"

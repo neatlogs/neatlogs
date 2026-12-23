@@ -128,14 +128,15 @@ async def test_a_task_that_outlives_its_node_is_recorded_only_when_langchain_rep
     node_ended, detached_done = asyncio.Event(), asyncio.Event()
     tasks = []
 
-    async def slow(_):
-        await node_ended.wait()
-        return "settled"
+    class SlowModel(FakeMessagesListChatModel):
+        async def _agenerate(self, *args, **kwargs):
+            await node_ended.wait()
+            return await super()._agenerate(*args, **kwargs)
 
     async def detached():
         # A call that began inside the node may settle after it; a new one is not the graph's.
         if claimed_first:
-            await RunnableLambda(slow).with_config(run_name="claimed").ainvoke("x")
+            await SlowModel(responses=[AIMessage(content="settled")]).ainvoke("started inside")
         else:
             await node_ended.wait()
         await _model().ainvoke("a new call, after the node ended")
@@ -166,8 +167,8 @@ async def test_a_task_that_outlives_its_node_is_recorded_only_when_langchain_rep
     models = [span for span in spans if span.attributes.get("neatlogs.span.kind") == "llm"]
     # From Python 3.11, LangChain itself passes the graph's config into the leftover task and reports
     # its call as part of the graph. Before that nothing says so, and the call is left alone.
+    claimed = ["first"] if claimed_first else []
     leftover = ["LangGraph"] if sys.version_info >= (3, 11) else []
-    assert [by_id[span.parent.span_id].name for span in models] == [*leftover, "second"]
-    claimed = [span for span in spans if span.name == "claimed"]
-    assert [by_id[span.parent.span_id].name for span in claimed] == ["first"] * claimed_first
+    parents = [by_id[span.parent.span_id].name for span in models]
+    assert parents == [*claimed, *leftover, "second"]
     assert not handler._spans

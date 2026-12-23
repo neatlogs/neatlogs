@@ -141,10 +141,7 @@ class SystemPromptTemplate:
         ]
 
     def _render_string(self, text: str, variables: Dict[str, Any]) -> str:
-        result = text
-        for key, value in variables.items():
-            result = result.replace(f"{{{{{key}}}}}", str(value))
-        return result
+        return _render_template_string(text, variables)
 
     def __str__(self) -> str:
         """String representation showing template structure"""
@@ -216,10 +213,7 @@ class UserPromptTemplate:
         ]
 
     def _render_string(self, text: str, variables: Dict[str, Any]) -> str:
-        result = text
-        for key, value in variables.items():
-            result = result.replace(f"{{{{{key}}}}}", str(value))
-        return result
+        return _render_template_string(text, variables)
 
     def __str__(self) -> str:
         if isinstance(self.template, str):

@@ -31,8 +31,8 @@ from opentelemetry.trace import Link, Status, StatusCode
 from .delivery import DeliveryDiagnostics
 from .error_sanitization import is_error_log, sanitize_error_snapshot
 from .mask import effective_mask
-from .redaction import redact_span_snapshot
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
+from .redaction import redact_span_snapshot
 
 logger = logging.getLogger(__name__)
 _MASK_POOL_SIZE = 4
@@ -348,9 +348,7 @@ class MaskingSpanExporter(SpanExporter):
             changed = sanitize_error_snapshot(snapshot)
             if self._redact_secrets and redact_span_snapshot(snapshot):
                 changed = True
-            prepared[index] = (
-                _masked_span(span, snapshot, mask_metadata=False) if changed else span
-            )
+            prepared[index] = _masked_span(span, snapshot, mask_metadata=False) if changed else span
             mask = effective_mask(snapshot, self._global_mask)
             if mask is None:
                 continue

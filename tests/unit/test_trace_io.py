@@ -166,3 +166,117 @@ def test_another_client_never_writes_to_the_enclosing_trace():
     finally:
         first.shutdown()
         second.shutdown()
+
+
+async def _run_node(node):
+    """Run ``node`` in a LangGraph graph traced only by the callback handler."""
+    graph = pytest.importorskip("langgraph.graph")
+    from neatlogs.langchain import NeatlogsCallbackHandler
+
+    builder = graph.StateGraph(dict)
+    builder.add_node("answer", node)
+    builder.add_edge(graph.START, "answer")
+    builder.add_edge("answer", graph.END)
+    await builder.compile().ainvoke({}, config={"callbacks": [NeatlogsCallbackHandler()]})
+
+
+async def _question(state):
+    neatlogs.set_trace_input("the question")
+    return state
+
+
+@pytest.mark.asyncio
+async def test_a_langgraph_node_called_from_another_service_uses_its_own_root():
+    exporter = _provider()
+    caller = {"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+    try:
+        with neatlogs.extract_trace_context(caller):
+            await _run_node(_question)
+        (carrying,) = [
+            s for s in exporter.get_finished_spans() if "neatlogs.input.value" in s.attributes
+        ]
+        assert carrying.parent.is_remote
+        assert carrying.attributes["neatlogs.input.value"] == "the question"
+    finally:
+        set_neatlogs_provider(None)
+
+
+@pytest.mark.asyncio
+async def test_the_host_apps_own_tracing_does_not_hide_the_node():
+    exporter = _provider()
+    try:
+        with TracerProvider().get_tracer("host-app").start_as_current_span("host request"):
+            await _run_node(_question)
+        assert list(_declared(exporter).values()) == ["the question"]
+    finally:
+        set_neatlogs_provider(None)
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_outlives_its_node_does_not_change_the_graphs_input():
+    graph = pytest.importorskip("langgraph.graph")
+    from neatlogs.langchain import NeatlogsCallbackHandler
+
+    exporter = _provider()
+    node_ended, detached_done = asyncio.Event(), asyncio.Event()
+    tasks = []
+
+    async def detached():
+        await node_ended.wait()
+        neatlogs.set_trace_input("from a leftover task")
+        neatlogs.set_trace_output("from a leftover task")
+        detached_done.set()
+
+    async def first(state):
+        neatlogs.set_trace_input("the question")
+        tasks.append(asyncio.create_task(detached()))
+        return state
+
+    async def second(state):
+        node_ended.set()
+        await detached_done.wait()
+        neatlogs.set_trace_output("the answer")
+        return state
+
+    try:
+        builder = graph.StateGraph(dict)
+        builder.add_node("first", first)
+        builder.add_node("second", second)
+        builder.add_edge(graph.START, "first")
+        builder.add_edge("first", "second")
+        builder.add_edge("second", graph.END)
+        await builder.compile().ainvoke({}, config={"callbacks": [NeatlogsCallbackHandler()]})
+        await asyncio.gather(*tasks)
+        (root,) = [s for s in exporter.get_finished_spans() if s.parent is None]
+        assert root.attributes["neatlogs.input.value"] == "the question"
+        assert root.attributes["neatlogs.trace.output"] == "the answer"
+    finally:
+        set_neatlogs_provider(None)
+
+
+@pytest.mark.asyncio
+async def test_a_sampled_out_trace_inside_a_node_does_not_change_the_graphs_input():
+    from opentelemetry import context as context_api
+    from opentelemetry import trace as otel_trace
+
+    from neatlogs._wrap_utils import _NEATLOGS_PARENT_KEY
+
+    exporter = _provider()
+    sampled_out = otel_trace.NonRecordingSpan(
+        otel_trace.SpanContext(trace_id=1, span_id=2, is_remote=False)
+    )
+
+    async def node(state):
+        neatlogs.set_trace_input("the question")
+        token = context_api.attach(context_api.set_value(_NEATLOGS_PARENT_KEY, sampled_out))
+        try:
+            neatlogs.set_trace_input("of the sampled-out trace")
+        finally:
+            context_api.detach(token)
+        return state
+
+    try:
+        await _run_node(node)
+        assert list(_declared(exporter).values()) == ["the question"]
+    finally:
+        set_neatlogs_provider(None)

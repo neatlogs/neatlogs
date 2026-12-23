@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import sys
 from uuid import uuid4
 
 import pytest
@@ -119,7 +120,7 @@ async def test_an_inner_handler_hands_recording_back_to_the_outer_one(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claimed_first", [False, True])
-async def test_a_task_that_outlives_its_node_is_not_recorded_while_the_graph_runs(
+async def test_a_task_that_outlives_its_node_is_recorded_only_when_langchain_reports_it(
     monkeypatch, tracer_provider, in_memory_span_exporter, claimed_first
 ):
     graph = pytest.importorskip("langgraph.graph")
@@ -163,7 +164,10 @@ async def test_a_task_that_outlives_its_node_is_not_recorded_while_the_graph_run
     spans = in_memory_span_exporter.get_finished_spans()
     by_id = {span.context.span_id: span for span in spans}
     models = [span for span in spans if span.attributes.get("neatlogs.span.kind") == "llm"]
-    assert [by_id[span.parent.span_id].name for span in models] == ["second"]
+    # From Python 3.11, LangChain itself passes the graph's config into the leftover task and reports
+    # its call as part of the graph. Before that nothing says so, and the call is left alone.
+    leftover = ["LangGraph"] if sys.version_info >= (3, 11) else []
+    assert [by_id[span.parent.span_id].name for span in models] == [*leftover, "second"]
     claimed = [span for span in spans if span.name == "claimed"]
     assert [by_id[span.parent.span_id].name for span in claimed] == ["first"] * claimed_first
     assert not handler._spans

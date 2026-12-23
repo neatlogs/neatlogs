@@ -270,6 +270,7 @@ def init(
     capture_logs: bool = False,
     log_level: str = "INFO",
     mask: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+    redact_secrets: bool = True,
     pii_enabled: Optional[bool] = None,
     pii_entities: Optional[List[str]] = None,
     pii_span_types: Optional[List[str]] = None,
@@ -315,6 +316,9 @@ def init(
         log_level: Minimum Python logging level to capture when capture_logs=True.
                    Default: "INFO".
         mask: Optional callable applied to every span dict before export.
+        redact_secrets: Replace credentials in span content before export. On by
+            default; pass False (or set NEATLOGS_REDACT_SECRETS=0) to keep the
+            raw values. ``mask=`` still runs afterwards.
               Receives the full span dict and must return the (possibly modified) dict.
               Return None to drop the span entirely.
               Use this to redact PII from inputs, outputs, and attributes.
@@ -682,6 +686,7 @@ def init(
                     media_store=_media_store,
                     doctor_capture=_doctor_probe,
                     on_dropped=completion_processor.reject_exported_root,
+                    redact_secrets=redact_secrets,
                 ),
                 media_store=_media_store,
                 on_rejected=completion_processor.reject_exported_root,

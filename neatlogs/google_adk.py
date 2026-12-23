@@ -8,6 +8,7 @@ Usage:
     >>> # runner.run() / runner.run_async() are now traced
 """
 
+import contextlib
 import threading
 import time
 from typing import Any
@@ -349,28 +350,34 @@ def _patch_run(runner: Any) -> None:
         span = tracer.start_span(name="google_adk.runner.run", attributes=attrs)
         token = attach_as_current(span)
         start = time.perf_counter()
-        event_attrs = {}
-        failure = None
 
-        try:
-            events = orig_run(*args, **kwargs)
-            collected, event_attrs = _collect_events(events)
-        except BaseException as exc:
-            failure = exc
-            span.set_status(StatusCode.ERROR, str(exc))
-            span.record_exception(exc)
-            raise
-        finally:
-            detach(token)
-            duration_ms = (time.perf_counter() - start) * 1000
-            for attr_name, value in event_attrs.items():
-                span.set_attribute(attr_name, value)
-            span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
-            if failure is None:
-                span.set_status(StatusCode.OK)
-            span.end()
+        def stream():
+            collected = []
+            failure = None
+            try:
+                for event in orig_run(*args, **kwargs):
+                    collected.append(event)
+                    yield event
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                failure = exc
+                span.set_status(StatusCode.ERROR, str(exc))
+                span.record_exception(exc)
+                raise
+            finally:
+                with contextlib.suppress(Exception):
+                    detach(token)
+                duration_ms = (time.perf_counter() - start) * 1000
+                _, event_attrs = _collect_events(iter(collected))
+                for attr_name, value in event_attrs.items():
+                    span.set_attribute(attr_name, value)
+                span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
+                if failure is None:
+                    span.set_status(StatusCode.OK)
+                span.end()
 
-        return iter(collected)
+        return stream()
 
     runner.run = patched_run
     runner._neatlogs_patched = True

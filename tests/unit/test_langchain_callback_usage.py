@@ -237,3 +237,38 @@ async def test_retriever_callback_does_not_truncate_query_or_documents(
     assert span.attributes["neatlogs.retriever.query"] == query
     assert span.attributes["neatlogs.retriever.document_count"] == 12
     assert span.attributes["neatlogs.retriever.documents.11.content"] == retrieved[11].page_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "total_tokens": 140,
+            "prompt_tokens_details": {"cached_tokens": 64},
+            "completion_tokens_details": {"reasoning_tokens": 32},
+        },
+        {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "total_tokens": 140,
+            "input_tokens_details": {"cached_tokens": 64},
+            "output_tokens_details": {"reasoning_tokens": 32},
+        },
+    ],
+)
+async def test_callback_reads_openai_nested_token_details(
+    monkeypatch, in_memory_span_exporter, usage
+):
+    response = _chat_result(
+        {"input_tokens": 100, "output_tokens": 40, "total_tokens": 140},
+        llm_output={"token_usage": usage},
+    )
+    span = await _capture_callback_span(monkeypatch, in_memory_span_exporter, response)
+
+    assert span.attributes["neatlogs.llm.token_count.prompt"] == 100
+    assert span.attributes["neatlogs.llm.token_count.completion"] == 40
+    assert span.attributes["neatlogs.llm.token_count.cache_read"] == 64
+    assert span.attributes["neatlogs.llm.token_count.reasoning"] == 32

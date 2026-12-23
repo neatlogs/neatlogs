@@ -45,6 +45,7 @@ from .core.telemetry_v2 import (
     WrapperV2,
     normalize_span_v2,
 )
+from .core.trace_io import set_trace_input, set_trace_output
 from .decorators import span
 from .doctor_v2 import (
     DOCTOR_V2_FORMAT_VERSION,
@@ -353,6 +354,8 @@ __all__ = [
     "identify",
     "current_session_name",
     "current_parent_session_id",
+    "set_trace_input",
+    "set_trace_output",
     "inject_trace_context",
     "extract_trace_context",
     "log",

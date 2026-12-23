@@ -130,6 +130,13 @@ _PROXY_PASSTHROUGH_TYPES = (
 )
 
 
+_INVALID_ENDPOINT = (
+    "NEATLOGS_ENDPOINT is not valid. Set it to https://ingest.neatlogs.com (US) or "
+    "https://eu.ingest.neatlogs.com (EU). For your own collector, use its base URL or a URL "
+    "ending in /v1/traces."
+)
+
+
 def _normalize_traces_endpoint(endpoint: str) -> str:
     """Convert a Neatlogs base endpoint into the OTLP traces endpoint."""
     raw = (endpoint or "").strip().rstrip("/")
@@ -142,14 +149,10 @@ def _normalize_traces_endpoint(endpoint: str) -> str:
     parsed = urlparse(raw)
     if parsed.scheme and parsed.netloc:
         if parsed.path not in ("", "/"):
-            raise ValueError(
-                "NEATLOGS_ENDPOINT must be a base URL or an OTLP traces URL ending in /v1/traces."
-            )
+            raise ValueError(_INVALID_ENDPOINT)
         return f"{parsed.scheme}://{parsed.netloc}/v1/traces"
 
-    raise ValueError(
-        "NEATLOGS_ENDPOINT must be a base URL or an OTLP traces URL ending in /v1/traces."
-    )
+    raise ValueError(_INVALID_ENDPOINT)
 
 
 def configure(**kwargs: Any) -> None:

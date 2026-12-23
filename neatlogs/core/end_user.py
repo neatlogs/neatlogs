@@ -59,11 +59,15 @@ def apply_end_user_attributes(
     this is how wrapper-only code (whose root is an auto-root) gets an end-user
     without a user-controlled root.
     """
-    if not (end_user_id or end_user_metadata) and is_root:
+    if is_root and (not end_user_id or not end_user_metadata):
+        # Resolution is per field: an explicit argument wins for that
+        # field, the identify() context fills in the other.
         from .identity import current_end_user_id, current_end_user_metadata
 
-        end_user_id = current_end_user_id()
-        end_user_metadata = current_end_user_metadata()
+        if not end_user_id:
+            end_user_id = current_end_user_id()
+        if not end_user_metadata:
+            end_user_metadata = current_end_user_metadata()
     if not (end_user_id or end_user_metadata):
         return
     if not is_root:

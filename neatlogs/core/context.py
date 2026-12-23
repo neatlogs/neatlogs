@@ -2,12 +2,50 @@
 Context managers for manual span creation.
 """
 
+import sys
 from contextlib import contextmanager
+from functools import wraps
 from typing import Any, Callable, Dict, Optional, Union
 
 from opentelemetry import trace as otel_trace
 
 from ..errors import NeatlogsConfigurationError
+from .code_location import (
+    FILE_PATH,
+    FILE_REVISION,
+    capture_enabled,
+    register_user_source,
+    source_file_attributes,
+)
+
+
+def _with_code_location(create_context):
+    @wraps(create_context)
+    def wrapper(*args, **kwargs):
+        if not capture_enabled():
+            return create_context(*args, **kwargs)
+        try:
+            caller = sys._getframe(1)
+            code = caller.f_code
+            register_user_source(code.co_filename)
+            attributes = {
+                **source_file_attributes(code.co_filename),
+                "code.line.number": caller.f_lineno,
+                "code.function.name": getattr(code, "co_qualname", code.co_name),
+                "code.namespace": caller.f_globals.get("__name__"),
+            }
+        except Exception:
+            # A host audit hook can deny frame inspection. Source capture is optional.
+            attributes = {}
+
+        if FILE_PATH in kwargs or f"neatlogs.{FILE_PATH}" in kwargs:
+            attributes.pop(FILE_REVISION, None)
+        for key, value in attributes.items():
+            if value is not None and f"neatlogs.{key}" not in kwargs:
+                kwargs.setdefault(key, value)
+        return create_context(*args, **kwargs)
+
+    return wrapper
 
 
 def _reject_http_span_kind(kind: Any, attributes: Dict[str, Any]) -> None:
@@ -23,6 +61,8 @@ def _reject_http_span_kind(kind: Any, attributes: Dict[str, Any]) -> None:
         )
 
 
+# Capture the call to trace(), before contextlib enters the generator.
+@_with_code_location
 @contextmanager
 def trace(
     name: str,
@@ -41,10 +81,14 @@ def trace(
     end_user_metadata: Optional[Dict[str, Any]] = None,
     session_name: Optional[str] = None,
     parent_session_id: Optional[str] = None,
+    prompt_version: Optional[str] = None,
+    checkpoint_id: Optional[str] = None,
     **attributes,
 ):
     """
     Context manager for prompt tracking and session management.
+
+    Records the call site's code location. Explicit source attributes take precedence.
 
     IMPORTANT: This is NOT required for basic tracing!
     - Framework code (LangChain, OpenAI, etc.) is auto-instrumented
@@ -85,6 +129,8 @@ def trace(
             session for filtering/analytics. Distinct from init(user_id=...).
         end_user_metadata: Optional dict of arbitrary end-user fields
             (e.g. {"plan": "pro", "email": "a@b.com"}), stored as JSON on the trace.
+        prompt_version: Optional prompt version identifier (``neatlogs.prompt.version``).
+        checkpoint_id: Optional checkpoint identifier for backtracking (``neatlogs.checkpoint.id``).
         **attributes: Additional attributes to set on the span
 
     Examples:
@@ -296,6 +342,10 @@ def trace(
     try:
         logger.debug(f"[trace] Creating {'root' if is_root else 'child'} span '{name}'")
         _set_span_attributes(span, kind, template_string, prompt_variables, version, attributes)
+        if prompt_version:
+            span.set_attribute("neatlogs.prompt.version", str(prompt_version))
+        if checkpoint_id:
+            span.set_attribute("neatlogs.checkpoint.id", str(checkpoint_id)[:200])
         # Session/end-user belong to the trace root only.
         span_is_root = is_root and auto_root is None
         apply_session_attributes(

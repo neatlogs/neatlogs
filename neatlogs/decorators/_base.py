@@ -8,11 +8,12 @@ import asyncio
 import functools
 import inspect
 import json
-from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple, TypeVar, Union
 
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import Status, StatusCode
+
+from ..core.code_location import capture_enabled, register_user_source, source_file_attributes
 
 F = TypeVar("F", bound=Callable[..., Any])
 _MAX_SEMANTIC_STREAM_EVENTS = 128
@@ -38,11 +39,9 @@ def _capture_code_attrs(func: Callable[..., Any]) -> Dict[str, Any]:
 
     attrs: Dict[str, Any] = {}
     try:
-        abs_path = inspect.getfile(target)
-        home = str(Path.home())
-        attrs["code.file.path"] = (
-            abs_path[len(home) :].lstrip("/") if abs_path.startswith(home) else abs_path
-        )
+        source_file = inspect.getfile(target)
+        register_user_source(source_file)
+        attrs.update(source_file_attributes(source_file))
     except (TypeError, OSError):
         pass
     attrs["code.function.name"] = getattr(target, "__qualname__", target.__name__)
@@ -104,10 +103,17 @@ def _serialize_obj(obj: Any) -> Any:
     return str(obj)
 
 
+_REPLAYABLE_SPAN_KINDS = frozenset(
+    {"TOOL", "MCP_TOOL", "RETRIEVER", "RERANKER", "VECTOR_STORE", "MEMORY", "GUARDRAIL"}
+)
+
+
 def _safe_json_dumps(value: Any, *, span=None) -> str:
-    if span is not None and (getattr(span, "attributes", None) or {}).get(
-        "openinference.span.kind"
-    ) in {"TOOL", "MCP_TOOL"}:
+    if (
+        span is not None
+        and (getattr(span, "attributes", None) or {}).get("openinference.span.kind")
+        in _REPLAYABLE_SPAN_KINDS
+    ):
         from ..replay.contracts import ReplayError, json_value
 
         try:
@@ -249,6 +255,9 @@ def _decorate_span(
         code_attrs = _capture_code_attrs(func)
         merged_attrs = {**code_attrs, **(attributes or {})}
 
+        def _span_attrs() -> Dict[str, Any]:
+            return merged_attrs if capture_enabled() else (attributes or {})
+
         def _initialize_auto_root(root: Any) -> None:
             from ..core.end_user import apply_end_user_attributes
             from ..core.session import apply_session_attributes
@@ -274,7 +283,7 @@ def _decorate_span(
                 version=version,
                 tags=tags,
                 metadata=metadata,
-                attributes=merged_attrs,
+                attributes=_span_attrs(),
             )
             apply_session_attributes(
                 span,
@@ -497,7 +506,7 @@ def _decorate_span(
                         version=version,
                         tags=tags,
                         metadata=metadata,
-                        attributes=merged_attrs,
+                        attributes=_span_attrs(),
                     )
                     # Session/end-user belong to the trace root only.
                     span_is_root = is_root and not span_context.has_auto_root
@@ -578,7 +587,7 @@ def _decorate_span(
                     version=version,
                     tags=tags,
                     metadata=metadata,
-                    attributes=merged_attrs,
+                    attributes=_span_attrs(),
                 )
                 # Session/end-user belong to the trace root only.
                 span_is_root = is_root and not span_context.has_auto_root

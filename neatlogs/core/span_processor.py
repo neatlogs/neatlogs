@@ -17,9 +17,12 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.trace import SpanKind
 
 from .attribute_processor import UnifiedAttributeProcessor
+from .backtracking import StepSequenceTracker, apply_provenance_attributes
+from .code_location import capture_enabled, user_call_site
 from .error_sanitization import sanitize_error_snapshot
 from .logger import get_logger
 from .span_kind import SEMANTIC_SPAN_KINDS, resolve_explicit_span_kind
+from .vcs import DIRTY, REVISION, CommitIdentity
 
 logger = get_logger()
 
@@ -96,6 +99,35 @@ def is_http_span(span) -> bool:
         return False
 
 
+# Spans from these scopes record their own location (definition or call site).
+_SELF_LOCATED_SCOPES = ("neatlogs.decorators", "neatlogs.core.context")
+_CODE_LOCATION_KEYS = ("code.file.path", "neatlogs.code.file.path", "code.filepath")
+
+
+def _apply_call_site(span: Span) -> None:
+    """Record where application code started an auto-captured span."""
+    try:
+        scope = getattr(getattr(span, "instrumentation_scope", None), "name", "") or ""
+        if scope.startswith(_SELF_LOCATED_SCOPES):
+            return
+        attrs = span.attributes or {}
+        if any(key in attrs for key in _CODE_LOCATION_KEYS):
+            return
+        site = user_call_site()
+        if site:
+            span.set_attributes(site)
+    except Exception:
+        pass
+
+
+def _apply_vcs_dirty(span: Span, identity: Optional[CommitIdentity]) -> None:
+    try:
+        if identity and identity.has_changes(span.resource.attributes.get(REVISION)):
+            span.set_attribute(DIRTY, True)
+    except Exception:
+        pass
+
+
 class NeatlogsSpanProcessor(SpanProcessor):
     def __init__(
         self,
@@ -103,11 +135,19 @@ class NeatlogsSpanProcessor(SpanProcessor):
         mask: Optional[Callable[[Dict[str, Any]], Any]] = None,
         emit_completion_markers: bool = True,
         own_all_spans: bool = False,
+        environment: Optional[str] = None,
+        release: Optional[str] = None,
+        commit_identity: Optional[CommitIdentity] = None,
     ):
         self.debug = debug
+        self._commit_identity = commit_identity
         self.mask = mask
         self.emit_completion_markers = emit_completion_markers
         self.own_all_spans = own_all_spans
+        self.environment = environment
+        self.release = release
+        self._capture_code_location = capture_enabled()
+        self._trace_step_seq = StepSequenceTracker()
 
         self._init_processor()
         self._init_file_logging()
@@ -221,6 +261,19 @@ class NeatlogsSpanProcessor(SpanProcessor):
                     from ..replay.session import stamp_replay_span
 
                     stamp_replay_span(span)
+                    if not is_http_span(span):
+                        try:
+                            seq = self._trace_step_seq.next_seq(span.context.trace_id)
+                            span.set_attribute("neatlogs.step.seq", seq)
+                        except Exception:
+                            pass
+                    apply_provenance_attributes(
+                        span,
+                        environment=self.environment,
+                        release=self.release,
+                        is_root=span.parent is None,
+                    )
+                    _apply_vcs_dirty(span, self._commit_identity)
                     self._active_spans[span.context.span_id] = span
                     self._owned_span_ids.add(span.context.span_id)
                     marker = _verification_marker_from_env()
@@ -235,6 +288,8 @@ class NeatlogsSpanProcessor(SpanProcessor):
                 self._mark_interrupted(span, closing_reason)
                 span.end()
                 return
+            if owned and not is_completion_marker and self._capture_code_location:
+                _apply_call_site(span)
 
             # Stamp request-scoped identity (neatlogs.identify()) onto EVERY root
             # span as a fallback. trace()/@span set it explicitly after creation
@@ -327,6 +382,11 @@ class NeatlogsSpanProcessor(SpanProcessor):
     def on_end(self, span: ReadableSpan) -> None:
         with self._active_spans_lock:
             self._active_spans.pop(span.context.span_id, None)
+            if span.parent is None and not any(
+                active.context.trace_id == span.context.trace_id
+                for active in self._active_spans.values()
+            ):
+                self._trace_step_seq.release(span.context.trace_id)
             if self._completion_coordination_enabled:
                 self._downstream_pending.add(span.context.span_id)
         if self._closed:
@@ -779,8 +839,11 @@ class NeatlogsSpanProcessor(SpanProcessor):
             span_attrs = span._attributes
             if span_attrs is None:
                 return
+            stream_incomplete = attrs.get("neatlogs.stream.incomplete") in (True, "true")
             want_in = _nonempty("input.value") is None and agg.get("in_val")
-            want_out = _nonempty("output.value") is None and agg.get("out_val")
+            want_out = (
+                not stream_incomplete and _nonempty("output.value") is None and agg.get("out_val")
+            )
             if not (want_in or want_out):
                 return
             # A root created by neatlogs.trace()/@span is already ended (immutable

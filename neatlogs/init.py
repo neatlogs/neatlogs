@@ -63,6 +63,7 @@ _owns_tracer_provider = False  # True only when neatlogs created the provider (s
 
 
 _log_provider = None
+_stdlib_log_handler = None
 _span_processor = None
 _quiet_run_hints: List[str] = []
 _transport_span_processors = []
@@ -276,6 +277,8 @@ def init(
     isolate: Optional[bool] = None,
     register_shutdown_handlers: bool = True,
     uploads_enabled: Optional[bool] = None,
+    environment: Optional[str] = None,
+    release: Optional[str] = None,
     _doctor_probe: bool = False,
     _doctor_probe_exporter: Optional[Any] = None,
 ) -> None:
@@ -364,9 +367,12 @@ def init(
     from .replay.environment import configure_replay_from_environment
 
     configure_replay_from_environment()
+    from .core.backtracking import resolve_provenance
+
     uploads_enabled_resolved = resolve_uploads_enabled(
         uploads_enabled, os.getenv("NEATLOGS_UPLOADS_ENABLED")
     )
+    environment_resolved, release_resolved = resolve_provenance(environment, release)
     endpoint = _resolve_init_endpoint(endpoint)
 
     candidate_signature = _configuration_signature(
@@ -391,6 +397,8 @@ def init(
         isolate=isolate,
         register_shutdown_handlers=register_shutdown_handlers,
         uploads_enabled=uploads_enabled_resolved,
+        environment=environment_resolved,
+        release=release_resolved,
         _doctor_probe=_doctor_probe,
         _doctor_probe_exporter=_doctor_probe_exporter,
     )
@@ -516,7 +524,12 @@ def init(
         )
     if pii_span_types is not None:
         resource_attrs["neatlogs.pii.span_types"] = ",".join(pii_span_types)
-    resource = Resource.create(resource_attrs)
+    from .core.code_location import application_source_file
+    from .core.vcs import CommitIdentity
+
+    commit_identity = CommitIdentity(release_resolved, source_file=application_source_file())
+    base_resource = Resource.create(resource_attrs)
+    resource = commit_identity.apply(base_resource)
 
     global _session_config
     _session_config["user_id"] = user_id
@@ -556,7 +569,7 @@ def init(
         # unknown_service sentinel). Best-effort: never fail init on a custom provider.
         try:
             if getattr(provider, "resource", None) is not None:
-                provider._resource = provider.resource.merge(resource)
+                provider._resource = commit_identity.apply(provider.resource.merge(base_resource))
         except Exception:  # noqa: BLE001
             if debug:
                 logger.debug("Could not merge neatlogs resource onto provided provider")
@@ -611,12 +624,15 @@ def init(
     # NeatlogsSpanProcessor: pure pre-processing (attribute normalization + file logging)
     global _span_processor
     _span_processor = NeatlogsSpanProcessor(
+        commit_identity=commit_identity,
         debug=debug,
         mask=mask,
         emit_completion_markers=False,
         # A private/isolated pipeline contains only Neatlogs execution spans,
         # even when the caller retains provider shutdown ownership.
         own_all_spans=True,
+        environment=environment_resolved,
+        release=release_resolved,
     )
     provider.add_span_processor(_span_processor)
 
@@ -645,6 +661,7 @@ def init(
             _upload_authority,
             _media_store,
             diagnostics=_delivery_diagnostics,
+            commit_identity=commit_identity,
         )
         completion_processor = CompletionMarkerSpanProcessor(
             _span_processor,
@@ -694,7 +711,12 @@ def init(
     # neatlogs.log(), capture_stdout=True, and logging.* auto-capture all require
     # capture_logs=True. When False, nothing is captured as LOG spans.
     global _log_provider
-    if capture_logs:
+    if capture_logs and disable_export_resolved:
+        # Same gate as spans: a private provider with no exporter, and no root logging handler.
+        _log_provider = LoggerProvider(resource=resource)
+        if debug:
+            logger.debug("Export disabled — logs stay in process and logging.* is not captured")
+    elif capture_logs:
         from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
 
         from .core.log_exporter import NeatlogsLogFilter
@@ -737,27 +759,20 @@ def init(
                 )
             )
         )
-        try:
-            import logging as _stdlib_logging
+        import logging as _stdlib_logging
 
-            from opentelemetry.instrumentation.logging import LoggingInstrumentor
+        from .core.log import NeatlogsLoggingHandler
 
-            _stdlib_level = getattr(_stdlib_logging, log_level.upper(), _stdlib_logging.WARNING)
-            LoggingInstrumentor().instrument(
-                log_level=_stdlib_level,
-                logger_provider=_log_provider,
+        global _stdlib_log_handler
+        _detach_stdlib_log_handler()
+        _stdlib_level = getattr(_stdlib_logging, log_level.upper(), _stdlib_logging.WARNING)
+        _stdlib_log_handler = NeatlogsLoggingHandler(get_log_provider, level=_stdlib_level)
+        _stdlib_logging.getLogger().addHandler(_stdlib_log_handler)
+        if debug:
+            logger.debug(
+                "Neatlogs log capture enabled "
+                f"(logging.* at {log_level.upper()}+, endpoint: {logs_endpoint})"
             )
-            if debug:
-                logger.debug(
-                    "Neatlogs log capture enabled "
-                    f"(logging.* at {log_level.upper()}+, endpoint: {logs_endpoint})"
-                )
-        except ImportError:
-            if debug:
-                logger.debug(
-                    "opentelemetry-instrumentation-logging not installed — "
-                    "Install with: pip install opentelemetry-instrumentation-logging"
-                )
     elif debug:
         logger.debug("Log capture disabled (pass capture_logs=True to enable)")
 
@@ -1011,6 +1026,16 @@ def shutdown(
             _shutdown_condition.notify_all()
 
 
+def _detach_stdlib_log_handler() -> None:
+    """Remove the root handler NeatLogs installed; foreign handlers stay."""
+    global _stdlib_log_handler
+    handler, _stdlib_log_handler = _stdlib_log_handler, None
+    if handler is not None:
+        import logging as _stdlib_logging
+
+        _stdlib_logging.getLogger().removeHandler(handler)
+
+
 def _perform_shutdown(
     timeout_millis: int,
     termination_reason: str,
@@ -1030,6 +1055,8 @@ def _perform_shutdown(
         pass
 
     _restore_shutdown_signal_handlers()
+    # Before any bounded step, so a timed-out shutdown cannot leave it installed for re-init.
+    _detach_stdlib_log_handler()
 
     success = True
     deadline = time.monotonic() + max(0, timeout_millis) / 1000
@@ -1206,27 +1233,6 @@ def _perform_shutdown(
         else:
             logger.error("Wrapper bootstrap shutdown failed or timed out: %s", result)
             success = False
-
-    def uninstrument_logging() -> None:
-        # Only undo the logging patch NeatLogs installed. Touching an
-        # unconfigured or foreign instrumentor violates provider ownership.
-        if log_provider is not None:
-            try:
-                from opentelemetry.instrumentation.logging import LoggingInstrumentor
-
-                LoggingInstrumentor().uninstrument()
-            except Exception:
-                pass
-
-    completed, result = bounded_call(
-        uninstrument_logging,
-        deadline,
-        synchronous=synchronous,
-        worker=shutdown_worker,
-    )
-    if not completed:
-        logger.debug("Logging uninstrument timed out: %s", result)
-        success = False
 
     # Reverse the framework/provider instrumentation so a later init() (or a test
     # re-init with a fresh TracerProvider) rebinds cleanly instead of leaving the

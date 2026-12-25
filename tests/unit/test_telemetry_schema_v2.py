@@ -400,3 +400,17 @@ def test_flat_llm_finish_reason_reaches_the_first_choice():
     )
     assert semantic["response"]["choices"][0]["finish_reason"] == "stop"
     assert semantic["response"]["finish_reasons"] == ["stop"]
+
+
+def test_non_finite_numbers_do_not_break_normalization():
+    semantic = _canonical(
+        "llm",
+        {
+            "neatlogs.llm.provider": "openai",
+            "neatlogs.llm.token_count.prompt": float("inf"),
+            "neatlogs.llm.cost_usd": float("inf"),
+            "neatlogs.llm.metrics.ttft_ms": float("nan"),
+        },
+    )
+    assert semantic["usage"]["input_tokens"] is None
+    assert semantic["usage"]["cost_usd"] is None

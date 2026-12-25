@@ -79,7 +79,7 @@ def _integer(value: Any) -> Optional[int]:
         return None
     try:
         result = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return result if result >= 0 else None
 
@@ -91,7 +91,7 @@ def _number(value: Any) -> Optional[float]:
         result = float(value)
     except (TypeError, ValueError):
         return None
-    return result if result >= 0 else None
+    return result if math.isfinite(result) and result >= 0 else None
 
 
 def _signed_number(value: Any) -> Optional[float]:

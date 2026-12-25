@@ -32,6 +32,7 @@ from .delivery import DeliveryDiagnostics
 from .error_sanitization import is_error_log, sanitize_error_snapshot
 from .mask import effective_mask
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
+from .redaction import redact_span_snapshot
 
 logger = logging.getLogger(__name__)
 _MASK_POOL_SIZE = 4
@@ -334,6 +335,7 @@ class MaskingSpanExporter(SpanExporter):
         media_store: Any | None = None,
         doctor_capture: bool = False,
         on_dropped: Callable[[ReadableSpan], None] | None = None,
+        redact_secrets: bool = True,
     ) -> None:
         self._inner = inner
         self._global_mask = mask
@@ -342,6 +344,7 @@ class MaskingSpanExporter(SpanExporter):
         self._media_store = media_store
         self._doctor_capture = doctor_capture
         self._on_dropped = on_dropped
+        self._redact_secrets = redact_secrets
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         prepared: list[ReadableSpan | None] = [None] * len(spans)
@@ -349,11 +352,10 @@ class MaskingSpanExporter(SpanExporter):
         masked_indexes: list[int] = []
         for index, span in enumerate(spans):
             snapshot = _span_snapshot(span)
-            prepared[index] = (
-                _masked_span(span, snapshot, mask_metadata=False)
-                if sanitize_error_snapshot(snapshot)
-                else span
-            )
+            changed = sanitize_error_snapshot(snapshot)
+            if self._redact_secrets and redact_span_snapshot(snapshot):
+                changed = True
+            prepared[index] = _masked_span(span, snapshot, mask_metadata=False) if changed else span
             mask = effective_mask(snapshot, self._global_mask)
             if mask is None:
                 continue

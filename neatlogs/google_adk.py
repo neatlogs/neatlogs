@@ -152,6 +152,32 @@ def _get_runner_attributes(runner: Any) -> dict:
     return attrs
 
 
+def _event_usage(event) -> tuple:
+    """Return the (prompt, completion) tokens an adk event carries.
+
+    adk attaches the model's usage to the event itself; older shapes kept it on
+    the event's actions, so those are read as a fallback.
+    """
+    usage = getattr(event, "usage_metadata", None)
+    if usage is None:
+        actions = getattr(event, "actions", None)
+        for action in actions if isinstance(actions, list) else [actions]:
+            if not action:
+                continue
+            usage = getattr(action, "usage_metadata", None) or getattr(action, "usage", None)
+            if usage is not None:
+                break
+
+    if usage is None:
+        return 0, 0
+
+    prompt = getattr(usage, "prompt_token_count", None) or getattr(usage, "input_tokens", 0)
+    completion = getattr(usage, "candidates_token_count", None) or getattr(
+        usage, "output_tokens", 0
+    )
+    return prompt or 0, completion or 0
+
+
 def _collect_events(events) -> tuple:
     """Consume a generator/iterator of events, collecting them and extracting attributes."""
     collected = []
@@ -172,22 +198,9 @@ def _collect_events(events) -> tuple:
         if event_author:
             author = event_author
 
-        # Token usage from event actions
-        actions = getattr(event, "actions", None)
-        if actions:
-            for action in (actions if isinstance(actions, list) else [actions]):
-                usage = getattr(action, "usage_metadata", None) or getattr(action, "usage", None)
-                if usage:
-                    input_t = getattr(usage, "prompt_token_count", None) or getattr(
-                        usage, "input_tokens", 0
-                    )
-                    output_t = getattr(usage, "candidates_token_count", None) or getattr(
-                        usage, "output_tokens", 0
-                    )
-                    if input_t:
-                        total_input_tokens += input_t
-                    if output_t:
-                        total_output_tokens += output_t
+        event_input_tokens, event_output_tokens = _event_usage(event)
+        total_input_tokens += event_input_tokens
+        total_output_tokens += event_output_tokens
 
         # Tool use from function calls
         parts = None
@@ -255,21 +268,9 @@ async def _collect_events_async(events) -> tuple:
         if event_author:
             author = event_author
 
-        actions = getattr(event, "actions", None)
-        if actions:
-            for action in (actions if isinstance(actions, list) else [actions]):
-                usage = getattr(action, "usage_metadata", None) or getattr(action, "usage", None)
-                if usage:
-                    input_t = getattr(usage, "prompt_token_count", None) or getattr(
-                        usage, "input_tokens", 0
-                    )
-                    output_t = getattr(usage, "candidates_token_count", None) or getattr(
-                        usage, "output_tokens", 0
-                    )
-                    if input_t:
-                        total_input_tokens += input_t
-                    if output_t:
-                        total_output_tokens += output_t
+        event_input_tokens, event_output_tokens = _event_usage(event)
+        total_input_tokens += event_input_tokens
+        total_output_tokens += event_output_tokens
 
         parts = None
         if content and hasattr(content, "parts"):

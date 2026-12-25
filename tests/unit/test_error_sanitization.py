@@ -45,6 +45,22 @@ def test_error_text_redacts_common_credential_encodings_idempotently(text):
     assert sanitize_error_text(sanitized) == sanitized
 
 
+@pytest.mark.parametrize(
+    "scheme", ["Token", "token", "ApiKey", "Api-Key", "OAuth", "Negotiate", "NTLM"]
+)
+def test_error_text_redacts_credential_after_non_bearer_authorization_scheme(scheme):
+    sanitized = sanitize_error_text(
+        f"401 from upstream. Authorization: {scheme} FAKE_CREDENTIAL_123, retrying"
+    )
+    assert "FAKE_CREDENTIAL" not in sanitized
+    assert sanitized.endswith(", retrying")
+    assert sanitize_error_text(sanitized) == sanitized
+
+
+def test_error_text_keeps_plain_prose_after_password_label():
+    assert sanitize_error_text("reset email sent") == "reset email sent"
+
+
 def test_error_snapshot_keeps_captured_io_and_non_error_log_body():
     snapshot = {
         "attributes": {"input.value": "api_key=business-input", "output.value": False},

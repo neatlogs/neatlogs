@@ -14,6 +14,7 @@ PROJECT = ROOT / "pyproject.toml"
 LOCK = ROOT / "uv.lock"
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 RELEASE_PATHS = ("neatlogs", "pyproject.toml", "MANIFEST.in", "README.MD")
+DISTRIBUTIONS = {"bdist_wheel", "sdist"}
 
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -39,18 +40,25 @@ def registry() -> tuple[str, str, dict]:
     return latest, uploaded, data["releases"]
 
 
+def release_commit(version: str) -> str:
+    """The commit a release tag names now, or "" when it is not tagged."""
+    found = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}", check=False)
+    if found.returncode != 0:
+        return ""
+    sha = found.stdout.strip()
+    git("merge-base", "--is-ancestor", sha, "HEAD")
+    return sha
+
+
 def compare(left: str, right: str) -> int:
     a, b = tuple(map(int, left.split("."))), tuple(map(int, right.split(".")))
     return (a > b) - (a < b)
 
 
 def baseline(published: str, uploaded: str) -> tuple[str, str]:
-    tag = f"v{published}"
-    found = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}", check=False)
-    if found.returncode == 0:
-        sha = found.stdout.strip()
-        git("merge-base", "--is-ancestor", sha, "HEAD")
-        return sha, tag
+    sha = release_commit(published)
+    if sha:
+        return sha, f"v{published}"
     # Older releases lack tags. This estimate is only used once, until this
     # workflow creates its first exact source tag.
     found = git("rev-list", "--first-parent", "-1", f"--before={uploaded}", "HEAD")
@@ -77,19 +85,31 @@ def apply_version(old: str, new: str) -> None:
 
 
 def plan(apply: bool) -> dict:
+    """Decide what to release.
+
+    `source` is the exact commit to build and tag. It is a commit, never a tag
+    name, so every job works on the same code even if a tag changes meanwhile.
+    """
     current = version()
     published, uploaded, releases = registry()
     relation = compare(current, published)
+    head = git("rev-parse", "HEAD").stdout.strip()
+    missing = DISTRIBUTIONS - {item["packagetype"] for item in releases[published]}
     if relation < 0:
         raise ValueError(f"source {current} is behind PyPI {published}")
     if relation > 0:
         if current in releases:
             raise ValueError(f"{current} already exists on PyPI")
         target, bump, description = current, False, "version already patched in source"
-        tagged = git("rev-parse", "--verify", f"refs/tags/v{current}^{{commit}}", check=False)
-        retry_tag = f"v{current}" if tagged.returncode == 0 else ""
-        if retry_tag:
-            git("merge-base", "--is-ancestor", tagged.stdout.strip(), "HEAD")
+        # A tagged version that never reached PyPI is retried from its tag.
+        commit = release_commit(current) or head
+    elif missing:
+        # PyPI lists a version as soon as its first file arrives. Rebuilding here
+        # would give different files, so only the run that tested them can finish.
+        raise ValueError(
+            f"PyPI has only part of {current} (no {', '.join(sorted(missing))}). Rerun the failed jobs "
+            f"of the run that published it, or merge a new version"
+        )
     else:
         source, description = baseline(published, uploaded)
         diff = git("diff", "--quiet", source, "HEAD", "--", *RELEASE_PATHS, check=False)
@@ -98,8 +118,7 @@ def plan(apply: bool) -> dict:
         if diff.returncode == 0:
             return {"action": "skip", "version": current, "published": published, "baseline": description}
         major, minor, patch = map(int, current.split("."))
-        target, bump = f"{major}.{minor}.{patch + 1}", True
-        retry_tag = ""
+        target, bump, commit = f"{major}.{minor}.{patch + 1}", True, head
         if target in releases:
             raise ValueError(f"{target} already exists on PyPI")
     lock_text = LOCK.read_text()
@@ -108,7 +127,7 @@ def plan(apply: bool) -> dict:
     if apply and bump:
         apply_version(current, target)
     return {"action": "publish", "version": target, "published": published, "bump": bump,
-            "commit": bump, "baseline": description, "retry_tag": retry_tag}
+            "commit": bump, "baseline": description, "source": commit}
 
 
 def main() -> int:

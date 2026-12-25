@@ -23,6 +23,7 @@ This module is intentionally self-contained (it does NOT import
 ``neatlogs.openai``) so importing it never patches the base ``OpenAI`` client.
 """
 
+import asyncio
 import time
 from typing import Any, List, Optional
 
@@ -382,6 +383,10 @@ def _patch_embeddings(embeddings: Any, sync: bool = True) -> None:
             start = time.perf_counter()
             try:
                 response = await orig(*args, **kwargs)
+            except asyncio.CancelledError:
+                span.set_attribute("neatlogs.stream.cancelled", True)
+                span.end()
+                raise
             except Exception as e:
                 _err(span, e)
                 raise
@@ -627,6 +632,10 @@ def _patch_method(
             start = time.perf_counter()
             try:
                 response = await orig(*args, **kwargs)
+            except asyncio.CancelledError:
+                span.set_attribute("neatlogs.stream.cancelled", True)
+                span.end()
+                raise
             except Exception as e:
                 _err(span, e)
                 raise

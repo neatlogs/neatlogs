@@ -254,6 +254,32 @@ def _patch_run_sync(agent: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _abort_open(span: Any, token: Any, guard: Any, start: float, exc: BaseException) -> None:
+    """Clean up a wrapper whose inner ``__aenter__`` raised.
+
+    ``async with`` never calls our ``__aexit__`` when entering fails, so the AGENT span, the
+    current-span token and the re-entrancy guard have to be released here. Leaving the guard
+    set makes every later run in this context take the early return and go untraced, and the
+    undetached token makes new spans parent under a span that will never end.
+    """
+    if guard is not None:
+        _agent_span_active.reset(guard)
+    if token:
+        detach(token)
+    if span is None:
+        return
+    span.set_attribute(
+        "neatlogs.llm.metrics.duration_ms", round((time.perf_counter() - start) * 1000, 3)
+    )
+    if isinstance(exc, Exception):
+        span.set_status(StatusCode.ERROR, str(exc))
+        span.record_exception(exc)
+    else:
+        # Cancellation and other BaseExceptions are not failures to record as errors.
+        span.set_attribute("neatlogs.stream.cancelled", True)
+    span.end()
+
+
 def _patch_run_stream(agent: Any) -> None:
     if not hasattr(agent, "run_stream") or getattr(agent, "_neatlogs_run_stream_patched", False):
         return
@@ -295,7 +321,12 @@ class _StreamCtxWrapper:
         self._token = attach_as_current(self._span)
         self._guard = _agent_span_active.set(True)
         self._start = time.perf_counter()
-        self._result = await self._cm.__aenter__()
+        try:
+            self._result = await self._cm.__aenter__()
+        except BaseException as exc:
+            _abort_open(self._span, self._token, self._guard, self._start, exc)
+            self._span = self._token = self._guard = None
+            raise
         return self._result
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -364,7 +395,12 @@ class _IterCtxWrapper:
         self._token = attach_as_current(self._span)
         self._guard = _agent_span_active.set(True)
         self._start = time.perf_counter()
-        self._run = await self._cm.__aenter__()
+        try:
+            self._run = await self._cm.__aenter__()
+        except BaseException as exc:
+            _abort_open(self._span, self._token, self._guard, self._start, exc)
+            self._span = self._token = self._guard = None
+            raise
         return self._run
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):

@@ -425,12 +425,29 @@ class _AgnoStreamIter:
         self._last = ev
         return ev
 
-    def _finalize(self, error=None):
+    def close(self):
+        """Finish the span when the caller stops consuming the stream."""
+        self._finalize(abandoned=True)
+        close = getattr(self._it, "close", None)
+        if close is not None:
+            close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _finalize(self, error=None, abandoned=False):
         if self._done:
             return
         self._done = True
         detach(self._token)
         duration_ms = (time.perf_counter() - self._start) * 1000
+        if abandoned:
+            self._span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
+            _cancelled(self._span)
+            return
         if error is not None:
             self._span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
             self._span.set_status(StatusCode.ERROR, str(error))

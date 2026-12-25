@@ -9,12 +9,12 @@ auto-root wrappers, that nested child spans do not carry it, and that
 import asyncio
 import contextvars
 import time
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import neatlogs
@@ -23,6 +23,7 @@ from neatlogs._wrap_utils import (
     _neatlogs_root_kwargs,
     set_neatlogs_provider,
 )
+from neatlogs.core.byte_limited_exporter import ByteLimitedSpanExporter
 from neatlogs.core.context import trace as nl_trace
 from neatlogs.core.end_user import END_USER_ID_KEY, END_USER_METADATA_KEY
 from neatlogs.core.identity import (
@@ -31,6 +32,7 @@ from neatlogs.core.identity import (
     current_session_name,
     identify,
 )
+from neatlogs.core.masking_exporter import MaskingSpanExporter
 from neatlogs.core.propagation import extract_trace_context
 from neatlogs.core.session import (
     SESSION_ID_KEY,
@@ -39,6 +41,7 @@ from neatlogs.core.session import (
     _redact_pem_private_keys,
     apply_session_attributes,
     sanitize_session_name,
+    sanitize_session_snapshot,
 )
 from neatlogs.decorators.orchestration import span as neatlogs_span
 
@@ -1640,3 +1643,446 @@ def test_trace_preserves_empty_explicit_context_over_global_current(monkeypatch)
         set_neatlogs_provider(None)
         private_provider.shutdown()
         host_provider.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Round 3 review fixes: export-boundary session sanitization (F-1),
+# nested identify parent_session_id reset & self-parent guards (F-2/F-4),
+# and single-token oversized JOSE header JWT prefix redaction (F-3)
+# ---------------------------------------------------------------------------
+
+
+def test_sanitize_session_snapshot_fast_path_and_invariants():
+    """sanitize_session_snapshot fast-paths in O(1), preserves child session.id,
+    enforces root-only session.name/parent_id, and never raises on faulty inputs."""
+
+    class BrokenStr:
+        def __str__(self):
+            raise RuntimeError("boom")
+
+    # Non-MutableMapping attributes fast-path to False without raising.
+    assert sanitize_session_snapshot({"attributes": None}, is_root=True) is False
+    assert sanitize_session_snapshot({"attributes": "not-a-mapping"}, is_root=True) is False
+    assert (
+        sanitize_session_snapshot(
+            {"attributes": MappingProxyType({SESSION_NAME_KEY: "x"})}, is_root=True
+        )
+        is False
+    )
+
+    # Absent name & parent fast-path to False and preserve framework session.id on child spans.
+    child_fw = {"attributes": {SESSION_ID_KEY: "fw_session_1"}}
+    assert sanitize_session_snapshot(child_fw, is_root=False) is False
+    assert child_fw["attributes"] == {SESSION_ID_KEY: "fw_session_1"}
+
+    # Child span strips session.name & session.parent_id while keeping session.id intact.
+    child_dirty = {
+        "attributes": {
+            SESSION_ID_KEY: "fw_session_2",
+            SESSION_NAME_KEY: "Child Title",
+            SESSION_PARENT_ID_KEY: "parent_2",
+        }
+    }
+    assert sanitize_session_snapshot(child_dirty, is_root=False) is True
+    assert child_dirty["attributes"] == {SESSION_ID_KEY: "fw_session_2"}
+
+    # Clean root snapshot returns False without mutating.
+    clean_root = {
+        "attributes": {
+            SESSION_ID_KEY: "s_1",
+            SESSION_NAME_KEY: "Clean Title",
+            SESSION_PARENT_ID_KEY: "p_1",
+        }
+    }
+    assert sanitize_session_snapshot(clean_root, is_root=True) is False
+    assert clean_root["attributes"] == {
+        SESSION_ID_KEY: "s_1",
+        SESSION_NAME_KEY: "Clean Title",
+        SESSION_PARENT_ID_KEY: "p_1",
+    }
+
+    # Root sanitization: >255 truncation, secret/bidi/surrogate scrubbing, non-str coercion,
+    # self-parenting removal, whitespace trimming, and empty/broken removal.
+    dirty_root = {
+        "attributes": {
+            SESSION_ID_KEY: "s_1",
+            SESSION_NAME_KEY: "Title \u202e sk-proj-1234567890abcdef1234 \ud800 " + "a" * 300,
+            SESSION_PARENT_ID_KEY: "  s_1  ",
+        }
+    }
+    assert sanitize_session_snapshot(dirty_root, is_root=True) is True
+    cleaned_name = dirty_root["attributes"][SESSION_NAME_KEY]
+    assert len(cleaned_name) == 255
+    assert "sk-proj-" not in cleaned_name
+    assert "\u202e" not in cleaned_name
+    cleaned_name.encode("utf-8")
+    assert SESSION_PARENT_ID_KEY not in dirty_root["attributes"]
+
+    empty_and_broken = {
+        "attributes": {
+            SESSION_NAME_KEY: "   \x00\u202e  ",
+            SESSION_PARENT_ID_KEY: BrokenStr(),
+        }
+    }
+    assert sanitize_session_snapshot(empty_and_broken, is_root=True) is True
+    assert empty_and_broken["attributes"] == {}
+
+    coerced_root = {
+        "attributes": {
+            SESSION_ID_KEY: "s_coerced",
+            SESSION_NAME_KEY: 12345,
+            SESSION_PARENT_ID_KEY: "  p_trimmed  ",
+        }
+    }
+    assert sanitize_session_snapshot(coerced_root, is_root=True) is True
+    assert coerced_root["attributes"][SESSION_NAME_KEY] == "12345"
+    assert coerced_root["attributes"][SESSION_PARENT_ID_KEY] == "p_trimmed"
+
+    surrogate_parent = {
+        "attributes": {
+            SESSION_ID_KEY: "s_surr",
+            SESSION_PARENT_ID_KEY: "p_\ud8001",
+        }
+    }
+    assert sanitize_session_snapshot(surrogate_parent, is_root=True) is True
+    assert surrogate_parent["attributes"][SESSION_PARENT_ID_KEY] == "p_1"
+    surrogate_parent["attributes"][SESSION_PARENT_ID_KEY].encode("utf-8")
+
+
+def test_masking_and_byte_limited_exporter_enforces_session_invariants_pre_and_post_mask():
+    """Pre-mask and post-mask export boundary enforces session.name / session.parent_id
+    invariants and prevents lone UTF-16 surrogates from crashing ByteLimitedSpanExporter
+    and dropping sibling spans in the same batch."""
+    # 1. Pre-mask (mask=None): both error sanitization and session sanitization run
+    # without short-circuiting, child session.id is preserved, and sibling spans survive.
+    raw_collector = InMemorySpanExporter()
+    raw_provider = TracerProvider()
+    raw_provider.add_span_processor(SimpleSpanProcessor(raw_collector))
+    raw_tracer = raw_provider.get_tracer(__name__)
+
+    with raw_tracer.start_as_current_span("pre_root_dirty") as r1:
+        r1.set_attribute("exception.message", "api_key=super_secret_value_12345")
+        r1.set_attribute(SESSION_ID_KEY, "s_pre")
+        r1.set_attribute(
+            SESSION_NAME_KEY,
+            "Root \ud800 sk-proj-1234567890abcdef1234 " + "x" * 300,
+        )
+        r1.set_attribute(SESSION_PARENT_ID_KEY, "s_pre")
+        with raw_tracer.start_as_current_span("pre_child_fw") as c1:
+            c1.set_attribute(SESSION_ID_KEY, "fw_child_session")
+            c1.set_attribute(SESSION_NAME_KEY, "Must Strip Child Name")
+            c1.set_attribute(SESSION_PARENT_ID_KEY, "Must Strip Child Parent")
+    with raw_tracer.start_as_current_span("pre_sibling_clean") as s1:
+        s1.set_attribute("custom.ok", "yes")
+
+    pre_spans = list(raw_collector.get_finished_spans())
+    raw_provider.shutdown()
+
+    pre_sink = InMemorySpanExporter()
+    pre_exporter = MaskingSpanExporter(ByteLimitedSpanExporter(pre_sink), mask=None)
+    try:
+        assert pre_exporter.export(pre_spans) is SpanExportResult.SUCCESS
+    finally:
+        pre_exporter.shutdown()
+
+    pre_by_name = {s.name: s for s in pre_sink.get_finished_spans()}
+    assert set(pre_by_name) == {"pre_root_dirty", "pre_child_fw", "pre_sibling_clean"}
+
+    pre_root = pre_by_name["pre_root_dirty"]
+    assert "super_secret_value_12345" not in pre_root.attributes["exception.message"]
+    assert "[REDACTED]" in pre_root.attributes["exception.message"]
+    assert "neatlogs.capture_fidelity" not in pre_root.attributes
+    assert len(pre_root.attributes[SESSION_NAME_KEY]) == 255
+    assert "sk-proj-" not in pre_root.attributes[SESSION_NAME_KEY]
+    pre_root.attributes[SESSION_NAME_KEY].encode("utf-8")
+    assert SESSION_PARENT_ID_KEY not in pre_root.attributes
+
+    pre_child = pre_by_name["pre_child_fw"]
+    assert pre_child.attributes.get(SESSION_ID_KEY) == "fw_child_session"
+    assert SESSION_NAME_KEY not in pre_child.attributes
+    assert SESSION_PARENT_ID_KEY not in pre_child.attributes
+
+    assert pre_by_name["pre_sibling_clean"].attributes.get("custom.ok") == "yes"
+
+    # 2. Post-mask: user mask expands >255, empties name, injects secret/bidi/surrogate,
+    # sets self-parent, injects child session name/parent while keeping child session.id,
+    # and returns a read-only MappingProxyType — all scrubbed before ByteLimitedSpanExporter.
+    post_collector = InMemorySpanExporter()
+    post_provider = TracerProvider()
+    post_provider.add_span_processor(SimpleSpanProcessor(post_collector))
+    post_tracer = post_provider.get_tracer(__name__)
+
+    with post_tracer.start_as_current_span("post_expand"):
+        pass
+    with post_tracer.start_as_current_span("post_empty"):
+        pass
+    with post_tracer.start_as_current_span("post_surrogate_secret"):
+        pass
+    with post_tracer.start_as_current_span("post_self_parent") as sp:
+        sp.set_attribute(SESSION_ID_KEY, "s_self")
+    with post_tracer.start_as_current_span("post_readonly_attrs"):
+        pass
+    with post_tracer.start_as_current_span("post_parent_for_child") as p_root:
+        p_root.set_attribute(SESSION_ID_KEY, "s_outer")
+        with post_tracer.start_as_current_span("post_child_injected"):
+            pass
+    with post_tracer.start_as_current_span("post_sibling_ok") as sib:
+        sib.set_attribute("sibling.preserved", True)
+
+    post_spans = list(post_collector.get_finished_spans())
+    post_provider.shutdown()
+
+    def hostile_mask(snapshot):
+        name = snapshot["name"]
+        attrs = snapshot["attributes"]
+        if name == "post_expand":
+            attrs[SESSION_NAME_KEY] = "Expanded " + "z" * 300
+        elif name == "post_empty":
+            attrs[SESSION_NAME_KEY] = "   \t\n  "
+        elif name == "post_surrogate_secret":
+            attrs[SESSION_NAME_KEY] = "Leak \u202e sk-proj-1234567890abcdef1234 \ud800 end"
+            attrs[SESSION_PARENT_ID_KEY] = "  valid_parent  "
+        elif name == "post_self_parent":
+            attrs[SESSION_PARENT_ID_KEY] = "s_self"
+        elif name == "post_readonly_attrs":
+            snapshot["attributes"] = MappingProxyType(
+                {SESSION_NAME_KEY: "Readonly \ud800 " + "q" * 300}
+            )
+        elif name == "post_child_injected":
+            attrs[SESSION_ID_KEY] = "fw_child_kept"
+            attrs[SESSION_NAME_KEY] = "Injected child title"
+            attrs[SESSION_PARENT_ID_KEY] = "Injected child parent"
+        return snapshot
+
+    post_sink = InMemorySpanExporter()
+    post_exporter = MaskingSpanExporter(ByteLimitedSpanExporter(post_sink), mask=hostile_mask)
+    try:
+        assert post_exporter.export(post_spans) is SpanExportResult.SUCCESS
+    finally:
+        post_exporter.shutdown()
+
+    post_by_name = {s.name: s for s in post_sink.get_finished_spans()}
+    assert set(post_by_name) == {
+        "post_expand",
+        "post_empty",
+        "post_surrogate_secret",
+        "post_self_parent",
+        "post_readonly_attrs",
+        "post_parent_for_child",
+        "post_child_injected",
+        "post_sibling_ok",
+    }
+
+    assert len(post_by_name["post_expand"].attributes[SESSION_NAME_KEY]) == 255
+    assert SESSION_NAME_KEY not in post_by_name["post_empty"].attributes
+
+    surr_attrs = post_by_name["post_surrogate_secret"].attributes
+    assert surr_attrs[SESSION_NAME_KEY] == "Leak [REDACTED] end"
+    surr_attrs[SESSION_NAME_KEY].encode("utf-8")
+    assert surr_attrs[SESSION_PARENT_ID_KEY] == "valid_parent"
+
+    assert SESSION_PARENT_ID_KEY not in post_by_name["post_self_parent"].attributes
+
+    ro_name = post_by_name["post_readonly_attrs"].attributes[SESSION_NAME_KEY]
+    assert len(ro_name) == 255
+    ro_name.encode("utf-8")
+
+    child_attrs = post_by_name["post_child_injected"].attributes
+    assert child_attrs.get(SESSION_ID_KEY) == "fw_child_kept"
+    assert SESSION_NAME_KEY not in child_attrs
+    assert SESSION_PARENT_ID_KEY not in child_attrs
+
+    assert post_by_name["post_sibling_ok"].attributes.get("sibling.preserved") is True
+
+
+def test_nested_identify_parent_reset_self_parent_guard_and_accessor_normalization():
+    """Nested identify(session_id=...) resets outer parent_session_id, returning to outer
+    session_id avoids self-parenting, per-call apply_session_attributes suppresses
+    self-parenting, and empty/whitespace identify values normalize to None."""
+    provider, exporter = _provider_with_neatlogs_processor()
+    _install(provider)
+    try:
+        # 1. Nested session_id switch resets parent_session_id (grandchild + return to root).
+        with identify(session_id="s_root", session_name="Root Title"):
+            assert current_session_id() == "s_root"
+            assert current_session_name() == "Root Title"
+            assert current_parent_session_id() is None
+
+            with identify(session_id="s_child", parent_session_id="s_root"):
+                assert current_session_id() == "s_child"
+                assert current_session_name() is None
+                assert current_parent_session_id() == "s_root"
+
+                # Omitting session_id or repeating the same session_id preserves parent_session_id.
+                with identify(end_user_id="u_same"):
+                    assert current_parent_session_id() == "s_root"
+                with identify(session_id="s_child", end_user_id="u_same_2"):
+                    assert current_parent_session_id() == "s_root"
+
+                # Switching to grandchild without parent_session_id MUST NOT leak s_root.
+                with identify(session_id="s_grandchild"):
+                    assert current_session_id() == "s_grandchild"
+                    assert current_session_name() is None
+                    assert current_parent_session_id() is None
+                    with nl_trace("grandchild_turn"):
+                        pass
+
+                assert current_session_id() == "s_child"
+                assert current_parent_session_id() == "s_root"
+
+                # Returning to outer s_root MUST NOT create self-parenting s_root -> s_root.
+                with identify(session_id="s_root"):
+                    assert current_session_id() == "s_root"
+                    assert current_session_name() is None
+                    assert current_parent_session_id() is None
+                    with nl_trace("return_root_turn"):
+                        pass
+
+                assert current_session_id() == "s_child"
+                assert current_parent_session_id() == "s_root"
+
+            assert current_session_id() == "s_root"
+            assert current_session_name() == "Root Title"
+            assert current_parent_session_id() is None
+
+        # 2. Explicit self-parenting in identify() yields None (same-block and inherited session_id).
+        with identify(session_id="s_cycle", parent_session_id="s_cycle"):
+            assert current_session_id() == "s_cycle"
+            assert current_parent_session_id() is None
+            with nl_trace("identify_self_parent_turn"):
+                pass
+
+        with identify(session_id="s_cycle", parent_session_id="  s_cycle  "):
+            assert current_parent_session_id() is None
+
+        with identify(session_id="s_cycle", parent_session_id="s_real_parent"):
+            assert current_parent_session_id() == "s_real_parent"
+            with identify(parent_session_id="s_cycle"):
+                assert current_session_id() == "s_cycle"
+                assert current_parent_session_id() is None
+            assert current_parent_session_id() == "s_real_parent"
+
+        # 3. F-4 accessor normalization parity for empty / whitespace / control-only / trimmed inputs.
+        with identify(session_id="s_norm", session_name="", parent_session_id="   "):
+            assert current_session_name() is None
+            assert current_parent_session_id() is None
+
+        with identify(session_id="s_norm", session_name="   \x00\u202e  ", parent_session_id=""):
+            assert current_session_name() is None
+            assert current_parent_session_id() is None
+
+        with identify(
+            session_id="s_norm",
+            session_name="  Clean\tTitle  ",
+            parent_session_id="  p_trimmed  ",
+        ):
+            assert current_session_name() == "Clean Title"
+            assert current_parent_session_id() == "p_trimmed"
+            with identify(session_name="", parent_session_id="   "):
+                assert current_session_name() is None
+                assert current_parent_session_id() is None
+            assert current_session_name() == "Clean Title"
+            assert current_parent_session_id() == "p_trimmed"
+
+        # 4. Per-call apply_session_attributes self-parenting suppression (including clearing
+        # pre-stamped parent_session_id from NeatlogsSpanProcessor.on_start).
+        with identify(session_id="s_outer", parent_session_id="s_grand"):
+            with nl_trace(
+                "percall_self_parent_override",
+                session_id="s_outer",
+                parent_session_id="s_outer",
+            ):
+                pass
+            with nl_trace(
+                "percall_self_parent_new",
+                session_id="s_new",
+                parent_session_id="  s_new  ",
+            ):
+                pass
+
+        class DictSpan:
+            def __init__(self):
+                self.attributes = {
+                    SESSION_ID_KEY: "s_direct",
+                    SESSION_PARENT_ID_KEY: "old_parent",
+                }
+
+            def set_attribute(self, key, value):
+                self.attributes[key] = value
+
+        direct_span = DictSpan()
+        apply_session_attributes(
+            direct_span,
+            session_id="s_direct",
+            is_root=True,
+            parent_session_id="s_direct",
+        )
+        assert direct_span.attributes == {SESSION_ID_KEY: "s_direct"}
+
+        by_name = {s.name: s for s in exporter.get_finished_spans()}
+        assert by_name["grandchild_turn"].attributes.get(SESSION_ID_KEY) == "s_grandchild"
+        assert SESSION_PARENT_ID_KEY not in by_name["grandchild_turn"].attributes
+
+        assert by_name["return_root_turn"].attributes.get(SESSION_ID_KEY) == "s_root"
+        assert SESSION_PARENT_ID_KEY not in by_name["return_root_turn"].attributes
+
+        assert by_name["identify_self_parent_turn"].attributes.get(SESSION_ID_KEY) == "s_cycle"
+        assert SESSION_PARENT_ID_KEY not in by_name["identify_self_parent_turn"].attributes
+
+        assert by_name["percall_self_parent_override"].attributes.get(SESSION_ID_KEY) == "s_outer"
+        assert SESSION_PARENT_ID_KEY not in by_name["percall_self_parent_override"].attributes
+
+        assert by_name["percall_self_parent_new"].attributes.get(SESSION_ID_KEY) == "s_new"
+        assert SESSION_PARENT_ID_KEY not in by_name["percall_self_parent_new"].attributes
+    finally:
+        set_neatlogs_provider(None)
+        provider.shutdown()
+
+
+def test_sanitize_session_name_single_token_oversized_jose_header_jwt():
+    """Single-token JWT at index 0 with >1,600-char base64url JOSE header segment
+    redacts to '[REDACTED]' without false-positiving ordinary prose or short words."""
+    oversized_header_jwt = "eyJ" + "a" * 1650 + ".eyJ" + "b" * 100 + ".sig1234567890"
+    assert sanitize_session_name(oversized_header_jwt) == "[REDACTED]"
+
+    # Uncompleted single-token JOSE header without a dot before the 1,536-char cap.
+    assert sanitize_session_name("eyJ" + "a" * 1700) == "[REDACTED]"
+
+    # Leading whitespace/controls/zero-width chars before/inside the oversized header.
+    assert (
+        sanitize_session_name("   \x00\u202e" + "eyJ" + "\u200b" + "a" * 1650 + ".eyJ" + "b" * 40)
+        == "[REDACTED]"
+    )
+
+    # First dot straddling the 1,536-char continuation cap.
+    assert (
+        sanitize_session_name("eyJ" + "a" * 1530 + ".eyJ" + "b" * 100 + ".sig1234567890")
+        == "[REDACTED]"
+    )
+
+    # Oversized non-eyJ second segment (e.g. JWE) cut off before the closing dot.
+    assert (
+        sanitize_session_name("eyJ" + "a" * 20 + "." + "b" * 1650 + ".sig1234567890")
+        == "[REDACTED]"
+    )
+
+    # Single token with key= prefix before the oversized JOSE header.
+    assert (
+        sanitize_session_name("token=eyJ" + "a" * 1650 + ".eyJ" + "b" * 40 + ".sig1234567890")
+        == "token=[REDACTED]"
+    )
+
+    # Ordinary prose, short words starting with eyJ, and non-secret huge strings stay intact.
+    assert sanitize_session_name("eyJ") == "eyJ"
+    assert sanitize_session_name("eyJshort") == "eyJshort"
+    assert sanitize_session_name("eyJ is a base64 JSON prefix") == "eyJ is a base64 JSON prefix"
+    assert sanitize_session_name("eyJ_demo_session_title") == "eyJ_demo_session_title"
+    assert sanitize_session_name("eyJabc " + "x" * 2000) == "eyJabc"
+    assert sanitize_session_name("A" * 200_000) == "A" * 255
+
+    # Linear-time bound (< 50 ms) on a 1 MiB oversized JOSE header JWT.
+    huge_jwt = "eyJ" + "a" * (1024 * 1024) + ".eyJ" + "b" * 100 + ".sig1234567890"
+    t0 = time.perf_counter()
+    assert sanitize_session_name(huge_jwt) == "[REDACTED]"
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 50.0, f"1 MiB oversized JWT took {elapsed_ms:.2f} ms (expected < 50 ms)"

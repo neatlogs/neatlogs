@@ -32,6 +32,7 @@ from .delivery import DeliveryDiagnostics
 from .error_sanitization import is_error_log, sanitize_error_snapshot
 from .mask import effective_mask
 from .otel_shutdown import DEFAULT_SHUTDOWN_TIMEOUT_MILLIS, shutdown_with_timeout
+from .session import sanitize_session_snapshot
 
 logger = logging.getLogger(__name__)
 _MASK_POOL_SIZE = 4
@@ -349,9 +350,11 @@ class MaskingSpanExporter(SpanExporter):
         masked_indexes: list[int] = []
         for index, span in enumerate(spans):
             snapshot = _span_snapshot(span)
+            err_changed = sanitize_error_snapshot(snapshot)
+            sess_changed = sanitize_session_snapshot(snapshot, is_root=(span.parent is None))
             prepared[index] = (
                 _masked_span(span, snapshot, mask_metadata=False)
-                if sanitize_error_snapshot(snapshot)
+                if err_changed or sess_changed
                 else span
             )
             mask = effective_mask(snapshot, self._global_mask)
@@ -370,7 +373,15 @@ class MaskingSpanExporter(SpanExporter):
                 masked,
             )
             if masked is not None:
+                masked_attrs = masked.get("attributes")
+                if (
+                    masked_attrs is not None
+                    and not isinstance(masked_attrs, dict)
+                    and isinstance(masked_attrs, Mapping)
+                ):
+                    masked["attributes"] = dict(masked_attrs)
                 sanitize_error_snapshot(masked)
+                sanitize_session_snapshot(masked, is_root=(spans[index].parent is None))
                 prepared[index] = _masked_span(prepared[index], masked)
             else:
                 prepared[index] = None

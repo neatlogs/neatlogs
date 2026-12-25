@@ -19,7 +19,7 @@ Canonical span attributes:
 
 import logging
 import re
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from contextlib import nullcontext
 from typing import Any, Optional
 
@@ -65,6 +65,13 @@ _STRIPPED_FORMAT_CHARS = frozenset(
         "\ufeff",
     }
 )
+# C-speed bounded skip for leading whitespace, controls, lone surrogates, and
+# stripped format chars (identical to the loop's empty-`out` skip condition).
+_LEADING_SKIP_RE = re.compile(
+    r"[\x00-\x20\x7f-\x9f\ud800-\udfff\s"
+    + "".join(re.escape(ch) for ch in sorted(_STRIPPED_FORMAT_CHARS))
+    + r"]+"
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 # Linear-time PEM private-key banner detector:
@@ -90,6 +97,13 @@ _SECRET_TOKEN_RE = re.compile(
         ]
     )
 )
+# Single-token uncompleted JWT/JWE prefix detector used when the linear
+# pre-collapse scan hits its bounded continuation cap mid-token at index 0
+# before seeing the closing segment separator(s).
+_UNCOMPLETED_JWT_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ(?:[A-Za-z0-9_-]{100,}|[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{100,})"
+    r"(?:\.[A-Za-z0-9_-]*)*$"
+)
 
 
 def _scan_and_collapse_session_name(text: str) -> str:
@@ -102,11 +116,14 @@ def _scan_and_collapse_session_name(text: str) -> str:
     """
     n = len(text)
     raw_limit = min(n, _MAX_RAW_SCAN_LEN)
+    leading = _LEADING_SKIP_RE.match(text, 0, raw_limit)
+    i = leading.end() if leading is not None else 0
+    if i >= raw_limit:
+        return ""
     out: list[str] = []
     pending_space = False
     in_token = False
     token_start = 0
-    i = 0
     stripped_format = _STRIPPED_FORMAT_CHARS
 
     while i < raw_limit:
@@ -202,6 +219,11 @@ def _scan_and_collapse_session_name(text: str) -> str:
                 # Exhausted raw continuation on a single token stuffed with
                 # stripped control chars before hitting the cleaned cap.
                 return ""
+            else:
+                token = "".join(out)
+                if "eyJ" in token:
+                    return _UNCOMPLETED_JWT_PREFIX_RE.sub("[REDACTED]", token)
+                return token
 
     return "".join(out)
 
@@ -269,6 +291,106 @@ def sanitize_session_name(value: Optional[Any]) -> Optional[str]:
         return text or None
     except Exception:
         return None
+
+
+def _normalize_parent_session_id(value: Any) -> str:
+    """Coerce and trim a session/parent identifier fail-open, stripping lone surrogates."""
+    if value is None:
+        return ""
+    try:
+        cleaned = str(value).strip()
+    except Exception:
+        return ""
+    if not cleaned:
+        return ""
+    try:
+        cleaned.encode("utf-8")
+    except UnicodeEncodeError:
+        cleaned = "".join(ch for ch in cleaned if not (0xD800 <= ord(ch) <= 0xDFFF)).strip()
+    return cleaned
+
+
+def sanitize_session_snapshot(snapshot: MutableMapping[str, Any], *, is_root: bool) -> bool:
+    """Enforce session name/parent invariants on an export snapshot fail-open.
+
+    Fast-paths in O(1) when neither ``neatlogs.session.name`` nor
+    ``neatlogs.session.parent_id`` is present in ``snapshot["attributes"]``.
+    Preserves ``neatlogs.session.id`` on non-root spans for framework
+    integrations (Agno, Google ADK, OpenInference ``session.id`` mapping).
+    Returns ``True`` iff ``snapshot["attributes"]`` was modified.
+    """
+    try:
+        if not isinstance(snapshot, Mapping):
+            return False
+        attributes = snapshot.get("attributes")
+        if not isinstance(attributes, MutableMapping):
+            return False
+        has_name = SESSION_NAME_KEY in attributes
+        has_parent = SESSION_PARENT_ID_KEY in attributes
+        if not has_name and not has_parent:
+            return False
+    except Exception:
+        return False
+
+    changed = False
+    if not is_root:
+        if has_name:
+            try:
+                attributes.pop(SESSION_NAME_KEY, None)
+                changed = True
+            except Exception:
+                pass
+        if has_parent:
+            try:
+                attributes.pop(SESSION_PARENT_ID_KEY, None)
+                changed = True
+            except Exception:
+                pass
+        return changed
+
+    if has_name:
+        try:
+            raw_name = attributes[SESSION_NAME_KEY]
+            cleaned = sanitize_session_name(raw_name)
+            if cleaned:
+                if type(raw_name) is not str or raw_name != cleaned:
+                    attributes[SESSION_NAME_KEY] = cleaned
+                    changed = True
+            else:
+                attributes.pop(SESSION_NAME_KEY, None)
+                changed = True
+        except Exception:
+            try:
+                attributes.pop(SESSION_NAME_KEY, None)
+                changed = True
+            except Exception:
+                pass
+
+    if has_parent:
+        try:
+            raw_parent = attributes[SESSION_PARENT_ID_KEY]
+            parent_str = _normalize_parent_session_id(raw_parent)
+            sid_str = ""
+            try:
+                raw_sid = attributes.get(SESSION_ID_KEY)
+                if raw_sid is not None:
+                    sid_str = _normalize_parent_session_id(raw_sid)
+            except Exception:
+                sid_str = ""
+            if not parent_str or (sid_str and parent_str == sid_str):
+                attributes.pop(SESSION_PARENT_ID_KEY, None)
+                changed = True
+            elif type(raw_parent) is not str or raw_parent != parent_str:
+                attributes[SESSION_PARENT_ID_KEY] = parent_str
+                changed = True
+        except Exception:
+            try:
+                attributes.pop(SESSION_PARENT_ID_KEY, None)
+                changed = True
+            except Exception:
+                pass
+
+    return changed
 
 
 def _delete_span_attribute_fail_open(span: Any, key: str) -> None:
@@ -351,10 +473,13 @@ def apply_session_attributes(
     except Exception:
         per_call_session_changed = False
 
+    resolved_sid_str = ""
     try:
         resolved_session_id = session_id or active_session_id
         if resolved_session_id:
-            span.set_attribute(SESSION_ID_KEY, str(resolved_session_id))
+            sid_text = str(resolved_session_id)
+            resolved_sid_str = _normalize_parent_session_id(sid_text)
+            span.set_attribute(SESSION_ID_KEY, sid_text)
     except Exception:
         pass
 
@@ -380,13 +505,11 @@ def apply_session_attributes(
             resolved_parent_session_id = None
         else:
             resolved_parent_session_id = current_parent_session_id()
-        parent_str = ""
-        if resolved_parent_session_id is not None:
-            try:
-                parent_str = str(resolved_parent_session_id).strip()
-            except Exception:
-                parent_str = ""
-        if parent_str:
+        parent_str = _normalize_parent_session_id(resolved_parent_session_id)
+        if parent_str and resolved_sid_str and parent_str == resolved_sid_str:
+            parent_str = ""
+            _delete_span_attribute_fail_open(span, SESSION_PARENT_ID_KEY)
+        elif parent_str:
             span.set_attribute(SESSION_PARENT_ID_KEY, parent_str)
         elif per_call_session_changed or parent_session_id is not None:
             _delete_span_attribute_fail_open(span, SESSION_PARENT_ID_KEY)

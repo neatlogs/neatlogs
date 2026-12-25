@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, Optional
 
+from .session import _normalize_parent_session_id, sanitize_session_name
+
 _session_id: ContextVar[Optional[str]] = ContextVar("neatlogs.session_id", default=None)
 _session_name: ContextVar[Optional[str]] = ContextVar("neatlogs.session_name", default=None)
 _parent_session_id: ContextVar[Optional[str]] = ContextVar(
@@ -67,21 +69,35 @@ def identify(
     Only non-None values are set, so nested ``identify()`` calls override one
     field without clearing the others — with one intentional exception: when a
     nested ``identify()`` switches to a different ``session_id`` without
-    passing ``session_name``, ``_session_name`` is reset to ``None`` for the
-    duration of the nested block so a child/subagent session never silently
-    inherits its parent's title. Restores all previous values on exit.
+    passing ``session_name`` or ``parent_session_id``, those fields are reset
+    to ``None`` for the duration of the nested block so a child/subagent
+    session never silently inherits its parent's title or parent linkage.
+    Non-``None`` ``session_name`` values are normalized via
+    ``sanitize_session_name()`` and non-``None`` ``parent_session_id`` values
+    are trimmed (suppressing self-parenting when equal to the effective
+    ``session_id``). Restores all previous values on exit.
     """
     tokens = []
     previous_session_id = _session_id.get()
-    session_changed = session_id is not None and session_id != previous_session_id
+    try:
+        session_changed = session_id is not None and session_id != previous_session_id
+    except Exception:
+        session_changed = False
+    effective_session_id = session_id if session_id is not None else previous_session_id
+    effective_sid_str = _normalize_parent_session_id(effective_session_id)
     if session_id is not None:
         tokens.append((_session_id, _session_id.set(session_id)))
     if session_name is not None:
-        tokens.append((_session_name, _session_name.set(session_name)))
+        tokens.append((_session_name, _session_name.set(sanitize_session_name(session_name))))
     elif session_changed:
         tokens.append((_session_name, _session_name.set(None)))
     if parent_session_id is not None:
-        tokens.append((_parent_session_id, _parent_session_id.set(parent_session_id)))
+        cleaned_parent: Optional[str] = _normalize_parent_session_id(parent_session_id) or None
+        if cleaned_parent and effective_sid_str and cleaned_parent == effective_sid_str:
+            cleaned_parent = None
+        tokens.append((_parent_session_id, _parent_session_id.set(cleaned_parent)))
+    elif session_changed:
+        tokens.append((_parent_session_id, _parent_session_id.set(None)))
     if end_user_id is not None:
         tokens.append((_end_user_id, _end_user_id.set(end_user_id)))
     if end_user_metadata is not None:

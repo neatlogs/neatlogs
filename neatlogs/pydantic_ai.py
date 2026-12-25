@@ -192,9 +192,7 @@ def _patch_run(agent: Any) -> None:
         try:
             result = await orig_run(*args, **kwargs)
         except asyncio.CancelledError:
-            span.set_attribute("neatlogs.stream.cancelled", True)
-            span.set_status(StatusCode.UNSET)
-            span.end()
+            _cancelled(span)
             raise
         except Exception as e:
             _err(span, e)
@@ -309,10 +307,13 @@ class _StreamCtxWrapper:
             duration_ms = (time.perf_counter() - self._start) * 1000
             if exc_type:
                 self._span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
-                self._span.set_status(StatusCode.ERROR, str(exc_val))
-                if exc_val:
-                    self._span.record_exception(exc_val)
-                self._span.end()
+                if issubclass(exc_type, asyncio.CancelledError):
+                    _cancelled(self._span)
+                else:
+                    self._span.set_status(StatusCode.ERROR, str(exc_val))
+                    if exc_val:
+                        self._span.record_exception(exc_val)
+                    self._span.end()
             else:
                 _finalize_run_span(self._span, self._result, duration_ms)
 
@@ -378,10 +379,13 @@ class _IterCtxWrapper:
             duration_ms = (time.perf_counter() - self._start) * 1000
             if exc_type:
                 self._span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
-                self._span.set_status(StatusCode.ERROR, str(exc_val))
-                if exc_val:
-                    self._span.record_exception(exc_val)
-                self._span.end()
+                if issubclass(exc_type, asyncio.CancelledError):
+                    _cancelled(self._span)
+                else:
+                    self._span.set_status(StatusCode.ERROR, str(exc_val))
+                    if exc_val:
+                        self._span.record_exception(exc_val)
+                    self._span.end()
             else:
                 result = getattr(self._run, "result", None)
                 _finalize_run_span(self._span, result, duration_ms)
@@ -564,6 +568,9 @@ def _patch_model_class(model_cls=None) -> None:
             token = attach_as_current(span)
             try:
                 response = await orig_request(self, messages, *a, **k)
+            except asyncio.CancelledError:
+                _cancelled(span)
+                raise
             except Exception as e:
                 _err(span, e)
                 raise
@@ -623,9 +630,13 @@ class _ModelStreamCtx:
             if self._token:
                 detach(self._token)
             if exc_type:
-                self._span.set_status(StatusCode.ERROR, str(exc_val))
-                if exc_val:
-                    self._span.record_exception(exc_val)
+                if issubclass(exc_type, asyncio.CancelledError):
+                    self._span.set_attribute("neatlogs.stream.cancelled", True)
+                    self._span.set_status(StatusCode.UNSET)
+                else:
+                    self._span.set_status(StatusCode.ERROR, str(exc_val))
+                    if exc_val:
+                        self._span.record_exception(exc_val)
             else:
                 # try to capture final usage/text from the streamed response
                 try:
@@ -683,6 +694,9 @@ def _patch_toolset_class() -> None:
         token = attach_as_current(span)
         try:
             result = await orig_call_tool(self, name, tool_args, ctx, tool, *a, **k)
+        except asyncio.CancelledError:
+            _cancelled(span)
+            raise
         except Exception as e:
             _err(span, e)
             raise
@@ -701,4 +715,10 @@ def _patch_toolset_class() -> None:
 def _err(span: Any, e: Exception) -> None:
     span.set_status(StatusCode.ERROR, str(e))
     span.record_exception(e)
+    span.end()
+
+
+def _cancelled(span: Any) -> None:
+    span.set_attribute("neatlogs.stream.cancelled", True)
+    span.set_status(StatusCode.UNSET)
     span.end()

@@ -31,6 +31,7 @@ Enable via ``neatlogs.init(instrumentations=["claude_agent_sdk"])`` or ``neatlog
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any, Dict, List, Optional
@@ -294,6 +295,12 @@ class _TracingQuery:
             except StopAsyncIteration:
                 self._finalize("ok")
                 raise
+            except asyncio.CancelledError:
+                # CancelledError is a BaseException, so a wait_for timeout, a task.cancel() or a
+                # disconnected caller used to blow straight past the Exception handler below and
+                # leave the orchestrator and tool spans open forever.
+                self._finalize("cancelled")
+                raise
             except Exception as e:
                 self._finalize("error", e)
                 raise
@@ -316,6 +323,18 @@ class _TracingQuery:
         if hasattr(self._q, "__aexit__"):
             return await self._q.__aexit__(*exc)
         return False
+
+    async def aclose(self) -> None:
+        """End the run early. A consumer that breaks out of the loop and closes the query gets a
+        finished span marked cancelled, instead of one left open until the process exits."""
+        self._finalize("cancelled")
+        inner = self.__dict__.get("_q")
+        closer = getattr(inner, "aclose", None)
+        if closer is not None:
+            try:
+                await closer()
+            except Exception:
+                pass
 
     # -- finalization ----------------------------------------------------------
 
@@ -345,7 +364,9 @@ class _TracingQuery:
             except Exception:
                 pass
         try:
-            if status == "error":
+            if status == "cancelled":
+                self._agent_span.set_attribute("neatlogs.stream.cancelled", True)
+            elif status == "error":
                 if isinstance(err, BaseException):
                     self._agent_span.set_status(StatusCode.ERROR, str(err))
                     self._agent_span.record_exception(err)

@@ -31,7 +31,7 @@ from .client import Client
 from .core.backtracking import checkpoint, report_diagnostic
 from .core.context import trace
 from .core.crewai_task_registry import register_crewai_task
-from .core.identity import identify
+from .core.identity import current_parent_session_id, current_session_name, identify
 from .core.llm_binder import bind_templates
 from .core.log import log
 from .core.masking_exporter import MaskContext
@@ -352,6 +352,8 @@ __all__ = [
     "span",
     "trace",
     "identify",
+    "current_session_name",
+    "current_parent_session_id",
     "set_trace_input",
     "set_trace_output",
     "inject_trace_context",

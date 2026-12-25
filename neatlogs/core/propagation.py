@@ -105,6 +105,8 @@ def extract_trace_context(
     carrier: Mapping[str, Any],
     *,
     session_id: Optional[str] = None,
+    session_name: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
     end_user_id: Optional[str] = None,
     end_user_metadata: Optional[Dict[str, Any]] = None,
 ) -> Iterator[None]:
@@ -119,13 +121,16 @@ def extract_trace_context(
         def handle(req):
             with neatlogs.extract_trace_context(req.headers,
                                                 session_id=req.session_id,
+                                                session_name=req.session_name,
+                                                parent_session_id=req.parent_session_id,
                                                 end_user_id=req.user_id):
                 with neatlogs.trace("do_tool"):   # joins the caller's trace
                     ...
 
     Identity does NOT ride the wire — the ``traceparent`` carries trace/span
-    linkage only — so re-bind ``session_id`` / ``end_user_id`` here from the
-    request payload (mirrors the Go SDK's ``ExtractTraceContext`` + ``Identify``).
+    linkage only — so re-bind ``session_id`` / ``session_name`` /
+    ``parent_session_id`` / ``end_user_id`` here from the request payload
+    (mirrors the Go SDK's ``ExtractTraceContext`` + ``Identify``).
 
     Isolation-safe: the remote parent is threaded on Neatlogs' PRIVATE context key
     (never the OTel global current-span), so a co-tenant instrumentor (Datadog /
@@ -170,6 +175,8 @@ def extract_trace_context(
             session_id=session_id,
             end_user_id=end_user_id,
             end_user_metadata=end_user_metadata,
+            session_name=session_name,
+            parent_session_id=parent_session_id,
         ):
             yield
     finally:

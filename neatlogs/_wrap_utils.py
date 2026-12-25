@@ -874,7 +874,14 @@ def _has_active_recording_parent() -> bool:
     the neatlogs backend (dangling → no root → no completion marker → never
     finalizes). But a foreign span nested INSIDE a neatlogs span (e.g. openlit's
     crew span between our kickoff and our llm.call) still has a neatlogs ancestor,
-    so we DO nest — otherwise the crew fragments into many single-span traces."""
+    so we DO nest — otherwise the crew fragments into many single-span traces.
+
+    In ISOLATED mode, check the private parent pointer directly via
+    ``_current_neatlogs_parent()`` so a copied context whose local parent span
+    has already ended agrees with ``_neatlogs_root_kwargs()`` and starts a fresh
+    root / auto-root rather than observing a stale ``_NEATLOGS_ACTIVE_KEY``."""
+    if _isolation_active():
+        return _current_neatlogs_parent() is not None
     current = otel_trace.get_current_span()
     if not (current and current.is_recording()):
         # No active span at all — but a neatlogs ancestor flag could still be set

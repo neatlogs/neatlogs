@@ -29,6 +29,9 @@ def _create_mcp_tool_decorator(
     tool_name: Optional[str] = None,
     description: Optional[str] = None,
     tool_json_schema: Optional[dict] = None,
+    session_id: Optional[str] = None,
+    session_name: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
     prompt_version: Optional[str] = None,
     checkpoint_id: Optional[str] = None,
 ) -> Callable[[F], F]:
@@ -42,7 +45,8 @@ def _create_mcp_tool_decorator(
     """
 
     def decorator(func: F) -> F:
-        from .._wrap_utils import neatlogs_span
+        from .._wrap_utils import _has_active_recording_parent, neatlogs_span
+        from ..core.session import apply_session_attributes
 
         span_name = name or f"{func.__name__}.tool"
         tool_name_attr = tool_name or func.__name__
@@ -63,6 +67,7 @@ def _create_mcp_tool_decorator(
 
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
+                is_root = not _has_active_recording_parent()
                 with neatlogs_span(
                     __name__,
                     span_name,
@@ -72,6 +77,13 @@ def _create_mcp_tool_decorator(
                     span.set_attribute("openinference.span.kind", "MCP_TOOL")
                     span.set_attribute("tool.name", tool_name_attr)
                     _apply_code_attrs(span)
+                    apply_session_attributes(
+                        span,
+                        session_id,
+                        is_root=is_root,
+                        session_name=session_name,
+                        parent_session_id=parent_session_id,
+                    )
 
                     if description:
                         span.set_attribute("tool.description", description)
@@ -125,6 +137,7 @@ def _create_mcp_tool_decorator(
 
             @functools.wraps(func)
             def sync_wrapper(*args, **kwargs):
+                is_root = not _has_active_recording_parent()
                 with neatlogs_span(
                     __name__,
                     span_name,
@@ -134,6 +147,13 @@ def _create_mcp_tool_decorator(
                     span.set_attribute("openinference.span.kind", "MCP_TOOL")
                     span.set_attribute("tool.name", tool_name_attr)
                     _apply_code_attrs(span)
+                    apply_session_attributes(
+                        span,
+                        session_id,
+                        is_root=is_root,
+                        session_name=session_name,
+                        parent_session_id=parent_session_id,
+                    )
 
                     if description:
                         span.set_attribute("tool.description", description)
@@ -209,6 +229,8 @@ def span(
     replay: bool | Literal["awaitable"] = False,
     # Session grouping (groups the traces of a conversation; set on the WORKFLOW root)
     session_id: Optional[str] = None,
+    session_name: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
     # End-user identity (one end-user per trace; usually set on the WORKFLOW root)
     end_user_id: Optional[str] = None,
     end_user_metadata: Optional[Dict[str, Any]] = None,
@@ -250,6 +272,11 @@ def span(
         parameters: Tool parameter schema
         replay: Opt in to JSON tool replay. "awaitable" requires an async def tool;
               synchronous factories returning Tasks/coroutines cannot be captured losslessly.
+
+        # Session grouping (typically only on the WORKFLOW root):
+        session_id: Session identifier for grouping multi-turn traces.
+        session_name: Optional human-readable session title (sanitized, root-only).
+        parent_session_id: Optional parent session identifier for child/subagent sessions (root-only).
 
         # End-user identity (typically only on the WORKFLOW root):
         end_user_id: Identifier of the END-USER this trace belongs to — the user
@@ -349,6 +376,9 @@ def span(
             name=name,
             tool_name=tool_name,
             description=description,
+            session_id=session_id,
+            session_name=session_name,
+            parent_session_id=parent_session_id,
             prompt_version=prompt_version,
             checkpoint_id=checkpoint_id,
         )
@@ -414,6 +444,8 @@ def span(
         # these at call time, and only when the decorated span is a root (no
         # active parent). The backend rolls the value up to group session traces.
         session_id=session_id,
+        session_name=session_name,
+        parent_session_id=parent_session_id,
         end_user_id=end_user_id,
         end_user_metadata=end_user_metadata,
     )

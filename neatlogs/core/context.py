@@ -79,6 +79,8 @@ def trace(
     session_id: Optional[str] = None,
     end_user_id: Optional[str] = None,
     end_user_metadata: Optional[Dict[str, Any]] = None,
+    session_name: Optional[str] = None,
+    parent_session_id: Optional[str] = None,
     prompt_version: Optional[str] = None,
     checkpoint_id: Optional[str] = None,
     **attributes,
@@ -118,12 +120,17 @@ def trace(
             backward compat; new code should use ``system_prompt_template``.
         prompt_variables: Deprecated alias for ``system_prompt_variables``.
         version: Optional version identifier
+        session_id: Session identifier for grouping multi-turn traces.
+        session_name: Optional human-readable session title (sanitized, root-only).
+        parent_session_id: Optional parent session identifier for child/subagent sessions (root-only).
         end_user_id: Identifier of the END-USER this trace belongs to — i.e. the
             user of your application, not the operator running the SDK. One
             end-user per trace; the backend rolls this up to the trace and its
             session for filtering/analytics. Distinct from init(user_id=...).
         end_user_metadata: Optional dict of arbitrary end-user fields
             (e.g. {"plan": "pro", "email": "a@b.com"}), stored as JSON on the trace.
+        prompt_version: Optional prompt version identifier (``neatlogs.prompt.version``).
+        checkpoint_id: Optional checkpoint identifier for backtracking (``neatlogs.checkpoint.id``).
         **attributes: Additional attributes to set on the span
 
     Examples:
@@ -214,13 +221,13 @@ def trace(
     if system_prompt_variables is not None:
         prompt_variables = system_prompt_variables
 
-    from .identity import current_end_user_id, current_end_user_metadata, current_session_id
+    from .identity import current_end_user_id, current_end_user_metadata
 
     session_config = get_session_config()
     user_id = session_config.get("user_id")
     # Identity resolution (per field): explicit per-call arg > identify() context.
-    # init() no longer carries session/end-user identity.
-    session_id = session_id or current_session_id()
+    # init() no longer carries session/end-user identity. Session fields fall back
+    # inside apply_session_attributes() only on root spans.
     end_user_id = end_user_id or current_end_user_id()
     end_user_metadata = end_user_metadata or current_end_user_metadata()
     # Only a NEATLOGS span counts as an active trace to nest under. A foreign span
@@ -264,7 +271,8 @@ def trace(
     # returns a context rooted at the neatlogs parent (or empty). When there is no
     # neatlogs parent, an empty context makes the span a true neatlogs root.
     if is_in_active_trace:
-        parent_ctx = _neatlogs_root_kwargs().get("context") or get_current()
+        explicit_ctx = _neatlogs_root_kwargs().get("context")
+        parent_ctx = explicit_ctx if explicit_ctx is not None else get_current()
     else:
         parent_ctx = Context()
 
@@ -311,7 +319,13 @@ def trace(
             attributes={"neatlogs.span.kind": "workflow", "neatlogs.auto_root": True},
         )
         apply_wrap_context_attributes(auto_root, is_root=True)
-        apply_session_attributes(auto_root, session_id, is_root=True)
+        apply_session_attributes(
+            auto_root,
+            session_id,
+            is_root=True,
+            session_name=session_name,
+            parent_session_id=parent_session_id,
+        )
         apply_end_user_attributes(auto_root, end_user_id, end_user_metadata, is_root=True)
         auto_root_token = attach_as_current(auto_root)
         parent_ctx = otel_trace.set_span_in_context(auto_root, parent_ctx)
@@ -334,7 +348,13 @@ def trace(
             span.set_attribute("neatlogs.checkpoint.id", str(checkpoint_id)[:200])
         # Session/end-user belong to the trace root only.
         span_is_root = is_root and auto_root is None
-        apply_session_attributes(span, session_id, is_root=span_is_root)
+        apply_session_attributes(
+            span,
+            session_id,
+            is_root=span_is_root,
+            session_name=session_name,
+            parent_session_id=parent_session_id,
+        )
         apply_end_user_attributes(span, end_user_id, end_user_metadata, is_root=span_is_root)
         if mask is not None:
             from .mask import register_mask

@@ -1,5 +1,6 @@
 """Decorator capture defaults to full fidelity with explicit local controls."""
 
+import pytest
 from opentelemetry import trace
 
 from neatlogs._wrap_utils import set_neatlogs_provider
@@ -101,3 +102,60 @@ def test_capture_keeps_ordinary_parameters_named_self(tracer_provider, in_memory
             _finished(in_memory_span_exporter, name).attributes["input.value"]
             == '{"self": "value"}'
         )
+
+
+def test_mcp_tool_capture_controls_are_honoured(tracer_provider, in_memory_span_exporter):
+    _install(tracer_provider)
+
+    @span(kind="MCP_TOOL", capture_input=False, capture_output=False)
+    def lookup(secret: str):
+        return {"result": secret.upper()}
+
+    assert lookup("hello") == {"result": "HELLO"}
+
+    captured = _finished(in_memory_span_exporter, "lookup.tool")
+    assert captured.attributes["tool.name"] == "lookup"
+    for key in (
+        "input.value",
+        "input.mime_type",
+        "mcp.tool.arguments",
+        "tool.parameters",
+        "output.value",
+        "output.mime_type",
+        "mcp.response.value",
+    ):
+        assert key not in captured.attributes
+
+
+def test_mcp_tool_capture_controls_are_independent(tracer_provider, in_memory_span_exporter):
+    _install(tracer_provider)
+
+    @span(kind="MCP_TOOL", capture_input=False)
+    def lookup(secret: str):
+        return secret.upper()
+
+    assert lookup("hello") == "HELLO"
+
+    captured = _finished(in_memory_span_exporter, "lookup.tool")
+    assert "input.value" not in captured.attributes
+    assert "mcp.tool.arguments" not in captured.attributes
+    assert captured.attributes["output.value"] == '{"result": "HELLO"}'
+
+
+@pytest.mark.asyncio
+async def test_async_mcp_tool_capture_controls_are_honoured(
+    tracer_provider, in_memory_span_exporter
+):
+    _install(tracer_provider)
+
+    @span(kind="MCP_TOOL", capture_input=False, capture_output=False)
+    async def lookup(secret: str):
+        return secret.upper()
+
+    assert await lookup("hello") == "HELLO"
+
+    captured = _finished(in_memory_span_exporter, "lookup.tool")
+    assert "input.value" not in captured.attributes
+    assert "mcp.tool.arguments" not in captured.attributes
+    assert "output.value" not in captured.attributes
+    assert "mcp.response.value" not in captured.attributes

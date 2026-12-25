@@ -31,6 +31,8 @@ def _create_mcp_tool_decorator(
     tool_json_schema: Optional[dict] = None,
     prompt_version: Optional[str] = None,
     checkpoint_id: Optional[str] = None,
+    capture_input: Optional[bool] = None,
+    capture_output: Optional[bool] = None,
 ) -> Callable[[F], F]:
     """
     Create MCP tool decorator with EXACT logic from original mcp_tool.py.
@@ -78,38 +80,40 @@ def _create_mcp_tool_decorator(
                     if tool_json_schema is not None:
                         span.set_attribute("tool.json_schema", json.dumps(tool_json_schema))
 
-                    try:
-                        # EXACT original logic: check args[0] first
-                        if args and hasattr(args[0], "model_dump"):
-                            arguments = args[0].model_dump()
-                        else:
-                            sig = inspect.signature(func)
-                            bound = sig.bind_partial(*args, **kwargs)
-                            bound.apply_defaults()
-                            arguments = dict(bound.arguments)
+                    if capture_input is not False:
+                        try:
+                            # EXACT original logic: check args[0] first
+                            if args and hasattr(args[0], "model_dump"):
+                                arguments = args[0].model_dump()
+                            else:
+                                sig = inspect.signature(func)
+                                bound = sig.bind_partial(*args, **kwargs)
+                                bound.apply_defaults()
+                                arguments = dict(bound.arguments)
 
-                        span.set_attribute("mcp.tool.arguments", json.dumps(arguments))
-                        span.set_attribute("tool.parameters", json.dumps(arguments))
-                        span.set_attribute("input.value", json.dumps(arguments))
-                        span.set_attribute("input.mime_type", "application/json")
-                    except Exception as e:
-                        logger.debug(f"Failed to set MCP tool input attributes: {e}")
+                            span.set_attribute("mcp.tool.arguments", json.dumps(arguments))
+                            span.set_attribute("tool.parameters", json.dumps(arguments))
+                            span.set_attribute("input.value", json.dumps(arguments))
+                            span.set_attribute("input.mime_type", "application/json")
+                        except Exception as e:
+                            logger.debug(f"Failed to set MCP tool input attributes: {e}")
 
                     try:
                         result = await func(*args, **kwargs)
-                        try:
-                            # EXACT original logic: wrap strings, set both attributes
-                            if isinstance(result, dict):
-                                span.set_attribute("mcp.response.value", json.dumps(result))
-                                span.set_attribute("output.value", json.dumps(result))
-                                span.set_attribute("output.mime_type", "application/json")
-                            elif isinstance(result, str):
-                                output = {"result": result}
-                                span.set_attribute("mcp.response.value", json.dumps(output))
-                                span.set_attribute("output.value", json.dumps(output))
-                                span.set_attribute("output.mime_type", "application/json")
-                        except Exception as e:
-                            logger.debug(f"Failed to set MCP tool output attributes: {e}")
+                        if capture_output is not False:
+                            try:
+                                # EXACT original logic: wrap strings, set both attributes
+                                if isinstance(result, dict):
+                                    span.set_attribute("mcp.response.value", json.dumps(result))
+                                    span.set_attribute("output.value", json.dumps(result))
+                                    span.set_attribute("output.mime_type", "application/json")
+                                elif isinstance(result, str):
+                                    output = {"result": result}
+                                    span.set_attribute("mcp.response.value", json.dumps(output))
+                                    span.set_attribute("output.value", json.dumps(output))
+                                    span.set_attribute("output.mime_type", "application/json")
+                            except Exception as e:
+                                logger.debug(f"Failed to set MCP tool output attributes: {e}")
 
                         span.set_status(Status(StatusCode.OK))
                         return result
@@ -140,38 +144,40 @@ def _create_mcp_tool_decorator(
                     if tool_json_schema is not None:
                         span.set_attribute("tool.json_schema", json.dumps(tool_json_schema))
 
-                    try:
-                        # EXACT original logic: check args[0] first
-                        if args and hasattr(args[0], "model_dump"):
-                            arguments = args[0].model_dump()
-                        else:
-                            sig = inspect.signature(func)
-                            bound = sig.bind_partial(*args, **kwargs)
-                            bound.apply_defaults()
-                            arguments = dict(bound.arguments)
+                    if capture_input is not False:
+                        try:
+                            # EXACT original logic: check args[0] first
+                            if args and hasattr(args[0], "model_dump"):
+                                arguments = args[0].model_dump()
+                            else:
+                                sig = inspect.signature(func)
+                                bound = sig.bind_partial(*args, **kwargs)
+                                bound.apply_defaults()
+                                arguments = dict(bound.arguments)
 
-                        span.set_attribute("mcp.tool.arguments", json.dumps(arguments))
-                        span.set_attribute("tool.parameters", json.dumps(arguments))
-                        span.set_attribute("input.value", json.dumps(arguments))
-                        span.set_attribute("input.mime_type", "application/json")
-                    except Exception as e:
-                        logger.debug(f"Failed to set MCP tool input attributes: {e}")
+                            span.set_attribute("mcp.tool.arguments", json.dumps(arguments))
+                            span.set_attribute("tool.parameters", json.dumps(arguments))
+                            span.set_attribute("input.value", json.dumps(arguments))
+                            span.set_attribute("input.mime_type", "application/json")
+                        except Exception as e:
+                            logger.debug(f"Failed to set MCP tool input attributes: {e}")
 
                     try:
                         result = func(*args, **kwargs)
-                        try:
-                            # EXACT original logic: wrap strings, set both attributes
-                            if isinstance(result, dict):
-                                span.set_attribute("mcp.response.value", json.dumps(result))
-                                span.set_attribute("output.value", json.dumps(result))
-                                span.set_attribute("output.mime_type", "application/json")
-                            elif isinstance(result, str):
-                                output = {"result": result}
-                                span.set_attribute("mcp.response.value", json.dumps(output))
-                                span.set_attribute("output.value", json.dumps(output))
-                                span.set_attribute("output.mime_type", "application/json")
-                        except Exception as e:
-                            logger.debug(f"Failed to set MCP tool output attributes: {e}")
+                        if capture_output is not False:
+                            try:
+                                # EXACT original logic: wrap strings, set both attributes
+                                if isinstance(result, dict):
+                                    span.set_attribute("mcp.response.value", json.dumps(result))
+                                    span.set_attribute("output.value", json.dumps(result))
+                                    span.set_attribute("output.mime_type", "application/json")
+                                elif isinstance(result, str):
+                                    output = {"result": result}
+                                    span.set_attribute("mcp.response.value", json.dumps(output))
+                                    span.set_attribute("output.value", json.dumps(output))
+                                    span.set_attribute("output.mime_type", "application/json")
+                            except Exception as e:
+                                logger.debug(f"Failed to set MCP tool output attributes: {e}")
 
                         span.set_status(Status(StatusCode.OK))
                         return result
@@ -351,6 +357,8 @@ def span(
             description=description,
             prompt_version=prompt_version,
             checkpoint_id=checkpoint_id,
+            capture_input=capture_input,
+            capture_output=capture_output,
         )
         if replay is False:
             return decorate

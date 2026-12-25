@@ -8,6 +8,8 @@ Usage:
     >>> # runner.run() / runner.run_async() are now traced
 """
 
+import asyncio
+import contextlib
 import threading
 import time
 from typing import Any
@@ -415,6 +417,7 @@ def _patch_run_async(runner: Any) -> None:
 
         collected = []
         failure = None
+        early_exit = False
         try:
             # Stream events to the caller as they arrive (keeps run_async an async
             # generator), buffering them so we can extract span attrs at the end.
@@ -424,19 +427,28 @@ def _patch_run_async(runner: Any) -> None:
             async for event in run_async(*args, **kwargs):
                 collected.append(event)
                 yield event
+        except (GeneratorExit, asyncio.CancelledError):
+            # Breaking out of the loop, or being cancelled, is a normal early exit.
+            early_exit = True
+            raise
         except BaseException as exc:
             failure = exc
             span.set_status(StatusCode.ERROR, str(exc))
             span.record_exception(exc)
             raise
         finally:
-            detach(token)
+            # The generator can be closed from another task, where the context
+            # token does not belong, so detaching must not mask the real outcome.
+            with contextlib.suppress(Exception):
+                detach(token)
             duration_ms = (time.perf_counter() - start) * 1000
             _, event_attrs = _collect_events(iter(collected))
             for attr_name, value in event_attrs.items():
                 span.set_attribute(attr_name, value)
             span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
-            if failure is None:
+            if early_exit:
+                span.set_attribute("neatlogs.stream.cancelled", True)
+            if failure is None and not early_exit:
                 span.set_status(StatusCode.OK)
             span.end()
 

@@ -179,7 +179,7 @@ def test_async_cancellation_ends_span_and_propagates(method, in_memory_span_expo
         asyncio.run(run())
         span = _span(in_memory_span_exporter, f"supermemory.{method}")
         assert span.status.status_code == trace.StatusCode.UNSET
-        assert span.attributes["neatlogs.cancelled"] is True
+        assert span.attributes["neatlogs.stream.cancelled"] is True
     finally:
         set_neatlogs_provider(None)
         provider.shutdown()

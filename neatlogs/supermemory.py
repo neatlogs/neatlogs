@@ -168,7 +168,7 @@ def _patch(client: Any, method: str, kind: str, attrs_fn: Callable, result_fn: C
                 response = await orig(*args, **kwargs)
             except asyncio.CancelledError:
                 try:
-                    span.set_attribute("neatlogs.cancelled", True)
+                    span.set_attribute("neatlogs.stream.cancelled", True)
                     span.set_status(StatusCode.UNSET)
                 except Exception:
                     pass

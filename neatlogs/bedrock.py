@@ -307,6 +307,7 @@ def _wrap_converse_stream(stream: Any, span: Any, start: float):
     finish_reason = None
     usage = None
     errored = False
+    left_early = False
     try:
         for event in stream:
             if isinstance(event, dict):
@@ -330,12 +331,18 @@ def _wrap_converse_stream(stream: Any, span: Any, start: float):
                 if event.get("metadata", {}).get("usage"):
                     usage = event["metadata"]["usage"]
             yield event
+    except GeneratorExit:
+        # The caller stopped reading (or closed the stream): the answer was never finished.
+        left_early = True
+        raise
     except Exception as e:
         errored = True
         _err(span, e)
         raise
     finally:
         if not errored:
+            if left_early:
+                span.set_attribute("neatlogs.stream.cancelled", True)
             full = "".join(text_parts)
             if full:
                 span.set_attribute("neatlogs.llm.output_messages.0.role", "assistant")
@@ -619,6 +626,7 @@ def _wrap_invoke_stream(body: Any, span: Any, vendor: str, start: float):
     prompt_tokens = completion_tokens = None
     finish_reason = None
     errored = False
+    left_early = False
     try:
         for event in body:
             chunk = event.get("chunk", {}) if isinstance(event, dict) else {}
@@ -643,12 +651,18 @@ def _wrap_invoke_stream(body: Any, span: Any, vendor: str, start: float):
                     prompt_tokens = metrics.get("inputTokenCount", prompt_tokens)
                     completion_tokens = metrics.get("outputTokenCount", completion_tokens)
             yield event
+    except GeneratorExit:
+        # The caller stopped reading (or closed the stream): the answer was never finished.
+        left_early = True
+        raise
     except Exception as e:
         errored = True
         _err(span, e)
         raise
     finally:
         if not errored:
+            if left_early:
+                span.set_attribute("neatlogs.stream.cancelled", True)
             full = "".join(text_parts)
             if full:
                 span.set_attribute("neatlogs.llm.output_messages.0.role", "assistant")

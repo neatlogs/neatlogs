@@ -68,6 +68,19 @@ class _ManagedSpanProcessor(SpanProcessor):
             return self._delegate.force_flush(timeout_millis)
 
 
+def guardrail_span_attributes(name: Any, triggered: Any) -> dict[str, Any]:
+    """The names telemetry v2 reads for a guardrail span.
+
+    Prefixed like every other neatlogs.* key: `neatlogs.guardrail.name` is what
+    `core/telemetry_v2.py` reads for the guardrail's name (the hermes and openai_agents
+    integrations write it too), and an unprefixed key never reaches the payload.
+    """
+    return {
+        "neatlogs.guardrail.name": str(name),
+        "neatlogs.guardrail.triggered": bool(triggered),
+    }
+
+
 class InstrumentationManager:
 
     def __init__(
@@ -711,8 +724,10 @@ class InstrumentationManager:
                 if isinstance(data, GuardrailSpanData):
                     otel_span = guardrail_spans.pop(span.span_id, None)
                     if otel_span is not None:
-                        otel_span.set_attribute("guardrail.name", data.name)
-                        otel_span.set_attribute("guardrail.triggered", bool(data.triggered))
+                        for key, value in guardrail_span_attributes(
+                            data.name, data.triggered
+                        ).items():
+                            otel_span.set_attribute(key, value)
                         otel_span.set_attribute(
                             "neatlogs.guardrail.passed", not bool(data.triggered)
                         )

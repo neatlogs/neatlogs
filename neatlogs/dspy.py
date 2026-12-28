@@ -166,7 +166,9 @@ def _patch_lm_class() -> None:
             attrs["neatlogs.llm.input"] = serialize({"messages": collected})
 
         for param in ("temperature", "max_tokens", "top_p"):
-            val = kwargs.get(param) or (getattr(self, "kwargs", {}) or {}).get(param)
+            val = kwargs.get(param)
+            if val is None:
+                val = (getattr(self, "kwargs", {}) or {}).get(param)
             if val is not None:
                 attrs[f"neatlogs.llm.{param}"] = val
 

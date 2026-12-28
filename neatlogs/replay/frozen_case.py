@@ -129,6 +129,7 @@ def _complete(span, attributes, *, allow_error: bool = False):
             "neatlogs.payload.truncated",
             "neatlogs.capture.truncated",
             "neatlogs.stream.incomplete",
+            "neatlogs.stream.capture_incomplete",
         )
     ]
     capture_fidelity = attributes.get("neatlogs.capture_fidelity")

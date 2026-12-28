@@ -415,6 +415,7 @@ def _patch_run_async(runner: Any) -> None:
 
         collected = []
         failure = None
+        completed = False
         try:
             # Stream events to the caller as they arrive (keeps run_async an async
             # generator), buffering them so we can extract span attrs at the end.
@@ -424,6 +425,12 @@ def _patch_run_async(runner: Any) -> None:
             async for event in run_async(*args, **kwargs):
                 collected.append(event)
                 yield event
+            completed = True
+        except GeneratorExit:
+            # The caller stopped reading and closed the generator. That is not a
+            # failure, but the run did not finish either: mark it the way every
+            # other streaming integration marks an abandoned stream.
+            raise
         except BaseException as exc:
             failure = exc
             span.set_status(StatusCode.ERROR, str(exc))
@@ -437,6 +444,8 @@ def _patch_run_async(runner: Any) -> None:
                 span.set_attribute(attr_name, value)
             span.set_attribute("neatlogs.llm.metrics.duration_ms", round(duration_ms, 3))
             if failure is None:
+                if not completed:
+                    span.set_attribute("neatlogs.stream.cancelled", True)
                 span.set_status(StatusCode.OK)
             span.end()
 

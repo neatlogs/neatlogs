@@ -882,7 +882,13 @@ class NeatlogsSpanProcessor(SpanProcessor):
             span_attrs = span._attributes
             if span_attrs is None:
                 return
-            stream_incomplete = attrs.get("neatlogs.stream.incomplete") in (True, "true")
+            # neatlogs.stream.incomplete marks an aborted stream; capture_incomplete is
+            # what _wrap_utils._mark_chunk_overflow sets when chunks were dropped. Both
+            # mean the root has no trustworthy output, so neither may be backfilled.
+            stream_incomplete = (
+                attrs.get("neatlogs.stream.incomplete") in (True, "true")
+                or attrs.get("neatlogs.stream.capture_incomplete") in (True, "true")
+            )
             want_in = _nonempty("input.value") is None and agg.get("in_val")
             want_out = (
                 not stream_incomplete and _nonempty("output.value") is None and agg.get("out_val")

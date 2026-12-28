@@ -464,20 +464,26 @@ def _set_usage(otel_span: Any, usage: Any) -> None:
     if not usage:
         return
     if isinstance(usage, dict):
-        input_tokens = usage.get("input_tokens") or usage.get("prompt_tokens")
-        output_tokens = usage.get("output_tokens") or usage.get("completion_tokens")
+        input_tokens = usage.get("input_tokens")
+        if input_tokens is None:
+            input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("output_tokens")
+        if output_tokens is None:
+            output_tokens = usage.get("completion_tokens")
         total = usage.get("total_tokens")
     else:
-        input_tokens = getattr(usage, "input_tokens", None) or getattr(usage, "prompt_tokens", None)
-        output_tokens = getattr(usage, "output_tokens", None) or getattr(
-            usage, "completion_tokens", None
-        )
+        input_tokens = getattr(usage, "input_tokens", None)
+        if input_tokens is None:
+            input_tokens = getattr(usage, "prompt_tokens", None)
+        output_tokens = getattr(usage, "output_tokens", None)
+        if output_tokens is None:
+            output_tokens = getattr(usage, "completion_tokens", None)
         total = getattr(usage, "total_tokens", None)
-    if input_tokens:
+    if input_tokens is not None:
         otel_span.set_attribute("neatlogs.llm.token_count.prompt", input_tokens)
-    if output_tokens:
+    if output_tokens is not None:
         otel_span.set_attribute("neatlogs.llm.token_count.completion", output_tokens)
-    if total:
+    if total is not None:
         otel_span.set_attribute("neatlogs.llm.token_count.total", total)
-    elif input_tokens and output_tokens:
+    elif input_tokens is not None and output_tokens is not None:
         otel_span.set_attribute("neatlogs.llm.token_count.total", input_tokens + output_tokens)

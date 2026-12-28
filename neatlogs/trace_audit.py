@@ -40,6 +40,7 @@ _INCOMPLETE_ATTR_FLAGS = (
     "neatlogs.payload.truncated",
     "neatlogs.capture.truncated",
     "neatlogs.stream.incomplete",
+    "neatlogs.stream.capture_incomplete",
 )
 MAX_V3_TRACE_BYTES = 16 * 1024 * 1024
 _KIND_ALIASES = {
@@ -826,7 +827,11 @@ def audit_trace(
 
     failed = {c["name"] for c in checks if c["status"] == "fail"}
     root_stream_incomplete = bool(
-        root is not None and _attrs(root).get("neatlogs.stream.incomplete") in (True, "true")
+        root is not None
+        and (
+            _attrs(root).get("neatlogs.stream.incomplete") in (True, "true")
+            or _attrs(root).get("neatlogs.stream.capture_incomplete") in (True, "true")
+        )
     )
     jev_ready = (
         not metadata_only

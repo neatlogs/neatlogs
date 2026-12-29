@@ -535,11 +535,11 @@ def _patch_model_class(model_cls=None) -> None:
 
             usage = getattr(response, "usage", None)
             if usage:
-                if getattr(usage, "input_tokens", None):
+                if getattr(usage, "input_tokens", None) is not None:
                     span.set_attribute("neatlogs.llm.token_count.prompt", usage.input_tokens)
-                if getattr(usage, "output_tokens", None):
+                if getattr(usage, "output_tokens", None) is not None:
                     span.set_attribute("neatlogs.llm.token_count.completion", usage.output_tokens)
-                if getattr(usage, "total_tokens", None):
+                if getattr(usage, "total_tokens", None) is not None:
                     span.set_attribute("neatlogs.llm.token_count.total", usage.total_tokens)
         span.set_status(StatusCode.OK)
         span.end()
@@ -644,11 +644,11 @@ class _ModelStreamCtx:
                     except Exception:
                         usage = None
                 if usage:
-                    if getattr(usage, "input_tokens", None):
+                    if getattr(usage, "input_tokens", None) is not None:
                         self._span.set_attribute(
                             "neatlogs.llm.token_count.prompt", usage.input_tokens
                         )
-                    if getattr(usage, "output_tokens", None):
+                    if getattr(usage, "output_tokens", None) is not None:
                         self._span.set_attribute(
                             "neatlogs.llm.token_count.completion", usage.output_tokens
                         )

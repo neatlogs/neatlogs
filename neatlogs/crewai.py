@@ -307,13 +307,13 @@ def _extract_token_usage(result: Any) -> dict:
         if isinstance(token_usage, dict)
         else (token_usage.__dict__ if hasattr(token_usage, "__dict__") else {})
     )
-    if usage.get("prompt_tokens"):
+    if usage.get("prompt_tokens") is not None:
         attrs["neatlogs.llm.token_count.prompt"] = usage["prompt_tokens"]
-    if usage.get("completion_tokens"):
+    if usage.get("completion_tokens") is not None:
         attrs["neatlogs.llm.token_count.completion"] = usage["completion_tokens"]
-    if usage.get("total_tokens"):
+    if usage.get("total_tokens") is not None:
         attrs["neatlogs.llm.token_count.total"] = usage["total_tokens"]
-    if usage.get("cached_tokens"):
+    if usage.get("cached_tokens") is not None:
         attrs["neatlogs.llm.token_count.cache_read"] = usage["cached_tokens"]
     return attrs
 

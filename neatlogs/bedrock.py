@@ -52,16 +52,64 @@ class BedrockInstrumentor:
 # ---------------------------------------------------------------------------
 
 
+_INFERENCE_PROFILE_PREFIXES = (
+    "global.",
+    "us.",
+    "eu.",
+    "apac.",
+    "us-gov.",
+    "jp.",
+    "au.",
+    "ca.",
+)
+
+_KNOWN_VENDORS = frozenset(
+    {
+        "ai21",
+        "amazon",
+        "anthropic",
+        "cohere",
+        "deepseek",
+        "google",
+        "luma",
+        "meta",
+        "minimax",
+        "mistral",
+        "moonshot",
+        "moonshotai",
+        "nvidia",
+        "openai",
+        "qwen",
+        "stability",
+        "twelvelabs",
+        "writer",
+        "zai",
+    }
+)
+
+
 def _vendor_from_model(model_id: Any) -> str:
     """Infer the model vendor from a Bedrock modelId (or inference profile ARN)."""
     mid = str(model_id or "")
-    # Strip cross-region inference profile prefixes like "us." / "eu." / ARNs.
+    # Strip cross-region inference profile prefixes like "global." / "us." / "eu." / ARNs.
     tail = mid.split("/")[-1]
-    for prefix in ("us.", "eu.", "apac.", "us-gov."):
+    stripped = False
+    for prefix in _INFERENCE_PROFILE_PREFIXES:
         if tail.startswith(prefix):
             tail = tail[len(prefix) :]
-    vendor = tail.split(".")[0] if "." in tail else ""
-    return vendor or "bedrock"
+            stripped = True
+            break
+    parts = tail.split(".")
+    if len(parts) < 2:
+        return "bedrock"
+    if (
+        not stripped
+        and len(parts) >= 3
+        and parts[0] not in _KNOWN_VENDORS
+        and parts[1] in _KNOWN_VENDORS
+    ):
+        return parts[1]
+    return parts[0] or "bedrock"
 
 
 def _start_span(name: str, model_id: Any, is_stream: bool) -> Any:

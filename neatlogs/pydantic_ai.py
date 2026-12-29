@@ -103,27 +103,27 @@ def _extract_usage(result: Any) -> dict:
 
     prompt = getattr(usage_obj, "input_tokens", None)
     if prompt is None:
-        prompt = getattr(usage_obj, "request_tokens", None) or getattr(
-            usage_obj, "prompt_tokens", None
-        )
+        prompt = getattr(usage_obj, "request_tokens", None)
+    if prompt is None:
+        prompt = getattr(usage_obj, "prompt_tokens", None)
     completion = getattr(usage_obj, "output_tokens", None)
     if completion is None:
-        completion = getattr(usage_obj, "response_tokens", None) or getattr(
-            usage_obj, "completion_tokens", None
-        )
+        completion = getattr(usage_obj, "response_tokens", None)
+    if completion is None:
+        completion = getattr(usage_obj, "completion_tokens", None)
     total = getattr(usage_obj, "total_tokens", None)
     cache_read = getattr(usage_obj, "cache_read_tokens", None)
     cache_write = getattr(usage_obj, "cache_write_tokens", None)
 
-    if prompt:
+    if prompt is not None:
         attrs["neatlogs.llm.token_count.prompt"] = prompt
-    if completion:
+    if completion is not None:
         attrs["neatlogs.llm.token_count.completion"] = completion
-    if total:
+    if total is not None:
         attrs["neatlogs.llm.token_count.total"] = total
-    if cache_read:
+    if cache_read is not None:
         attrs["neatlogs.llm.token_count.cache_read"] = cache_read
-    if cache_write:
+    if cache_write is not None:
         attrs["neatlogs.llm.token_count.cache_write"] = cache_write
     return attrs
 

@@ -230,11 +230,11 @@ def _finalize_lm(span: Any, lm: Any, result: Any, duration_ms: float) -> None:
             prompt_t = _u("prompt_tokens")
             completion_t = _u("completion_tokens")
             total_t = _u("total_tokens")
-            if prompt_t:
+            if prompt_t is not None:
                 span.set_attribute("neatlogs.llm.token_count.prompt", prompt_t)
-            if completion_t:
+            if completion_t is not None:
                 span.set_attribute("neatlogs.llm.token_count.completion", completion_t)
-            if total_t:
+            if total_t is not None:
                 span.set_attribute("neatlogs.llm.token_count.total", total_t)
 
             # Cached prompt tokens / reasoning tokens, when present (parity with the
@@ -242,11 +242,11 @@ def _finalize_lm(span: Any, lm: Any, result: Any, duration_ms: float) -> None:
             # model — the SDK does not emit a cost attribute.
             pd = _u("prompt_tokens_details")
             cached = getattr(pd, "cached_tokens", None) if pd is not None else None
-            if cached:
+            if cached is not None:
                 span.set_attribute("neatlogs.llm.token_count.cache_read", cached)
             cd = _u("completion_tokens_details")
             reasoning = getattr(cd, "reasoning_tokens", None) if cd is not None else None
-            if reasoning:
+            if reasoning is not None:
                 span.set_attribute("neatlogs.llm.token_count.reasoning", reasoning)
 
             model = getattr(resp, "model", None) if resp is not None else None

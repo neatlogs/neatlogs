@@ -111,7 +111,7 @@ def _patch_run_conversation() -> None:
         token = attach_as_current(span)
         try:
             result = orig(self, user_message, *args, **kwargs)
-        except Exception as e:
+        except BaseException as e:
             detach(token)
             span.set_status(StatusCode.ERROR, str(e))
             span.record_exception(e)
@@ -189,7 +189,7 @@ def _patch_tool_dispatch() -> None:
         token = attach_as_current(span)
         try:
             result = orig_dispatch(self, name, args, **kwargs)
-        except Exception as e:
+        except BaseException as e:
             detach(token)
             span.set_status(StatusCode.ERROR, str(e))
             span.record_exception(e)

@@ -15,6 +15,7 @@ from typing import Any
 from opentelemetry.trace import StatusCode
 
 from ._wrap_utils import attach_as_current, detach, get_tracer, serialize
+from .core.google_usage import COMPLETION_INCLUDES_REASONING, google_completion_tokens
 
 _ADK_BIND_LOCK = threading.RLock()
 _ADK_BOUND = False
@@ -152,11 +153,62 @@ def _get_runner_attributes(runner: Any) -> dict:
     return attrs
 
 
+def _new_usage_totals() -> dict:
+    """Running token totals for one run; ``None`` means the provider did not report it."""
+    return {"prompt": None, "candidates": None, "thoughts": None, "total": None}
+
+
+def _reported(usage: Any, *names: str) -> Any:
+    """First of ``names`` that ``usage`` actually reports, an explicit 0 included."""
+    for name in names:
+        value = getattr(usage, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def _accumulate_usage(totals: dict, usage: Any) -> None:
+    for key, names in (
+        ("prompt", ("prompt_token_count", "input_tokens")),
+        ("candidates", ("candidates_token_count", "output_tokens")),
+        ("thoughts", ("thoughts_token_count", "reasoning_tokens")),
+        ("total", ("total_token_count",)),
+    ):
+        value = _reported(usage, *names)
+        if value is None:
+            continue
+        totals[key] = value if totals[key] is None else totals[key] + value
+
+
+def _usage_attributes(totals: dict) -> dict:
+    """Map Gemini usage totals onto the shared token-count convention."""
+    attrs = {}
+    prompt = totals["prompt"]
+    thoughts = totals["thoughts"]
+    completion = google_completion_tokens(totals["candidates"], thoughts)
+
+    if prompt is not None:
+        attrs["neatlogs.llm.token_count.prompt"] = prompt
+    if completion is not None:
+        attrs["neatlogs.llm.token_count.completion"] = completion
+        if thoughts:
+            attrs[COMPLETION_INCLUDES_REASONING] = True
+    if thoughts is not None:
+        attrs["neatlogs.llm.token_count.reasoning"] = thoughts
+
+    total = totals["total"]
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    if total is not None:
+        attrs["neatlogs.llm.token_count.total"] = total
+
+    return attrs
+
+
 def _collect_events(events) -> tuple:
     """Consume a generator/iterator of events, collecting them and extracting attributes."""
     collected = []
-    total_input_tokens = 0
-    total_output_tokens = 0
+    usage_totals = _new_usage_totals()
     last_content = None
     tool_calls = []
     author = None
@@ -172,22 +224,18 @@ def _collect_events(events) -> tuple:
         if event_author:
             author = event_author
 
-        # Token usage from event actions
+        # Token usage: ADK reports it on the event itself; older versions put it on the actions
+        usage = getattr(event, "usage_metadata", None)
+        if usage is not None:
+            _accumulate_usage(usage_totals, usage)
         actions = getattr(event, "actions", None)
         if actions:
             for action in (actions if isinstance(actions, list) else [actions]):
-                usage = getattr(action, "usage_metadata", None) or getattr(action, "usage", None)
-                if usage:
-                    input_t = getattr(usage, "prompt_token_count", None) or getattr(
-                        usage, "input_tokens", 0
-                    )
-                    output_t = getattr(usage, "candidates_token_count", None) or getattr(
-                        usage, "output_tokens", 0
-                    )
-                    if input_t:
-                        total_input_tokens += input_t
-                    if output_t:
-                        total_output_tokens += output_t
+                action_usage = getattr(action, "usage_metadata", None) or getattr(
+                    action, "usage", None
+                )
+                if action_usage is not None:
+                    _accumulate_usage(usage_totals, action_usage)
 
         # Tool use from function calls
         parts = None
@@ -207,13 +255,7 @@ def _collect_events(events) -> tuple:
                         }
                     )
 
-    attrs = {}
-    if total_input_tokens:
-        attrs["neatlogs.llm.token_count.prompt"] = total_input_tokens
-    if total_output_tokens:
-        attrs["neatlogs.llm.token_count.completion"] = total_output_tokens
-    if total_input_tokens and total_output_tokens:
-        attrs["neatlogs.llm.token_count.total"] = total_input_tokens + total_output_tokens
+    attrs = _usage_attributes(usage_totals)
 
     if last_content:
         text_parts = []
@@ -238,8 +280,7 @@ def _collect_events(events) -> tuple:
 async def _collect_events_async(events) -> tuple:
     """Async version of _collect_events."""
     collected = []
-    total_input_tokens = 0
-    total_output_tokens = 0
+    usage_totals = _new_usage_totals()
     last_content = None
     tool_calls = []
     author = None
@@ -255,21 +296,18 @@ async def _collect_events_async(events) -> tuple:
         if event_author:
             author = event_author
 
+        # Token usage: ADK reports it on the event itself; older versions put it on the actions
+        usage = getattr(event, "usage_metadata", None)
+        if usage is not None:
+            _accumulate_usage(usage_totals, usage)
         actions = getattr(event, "actions", None)
         if actions:
             for action in (actions if isinstance(actions, list) else [actions]):
-                usage = getattr(action, "usage_metadata", None) or getattr(action, "usage", None)
-                if usage:
-                    input_t = getattr(usage, "prompt_token_count", None) or getattr(
-                        usage, "input_tokens", 0
-                    )
-                    output_t = getattr(usage, "candidates_token_count", None) or getattr(
-                        usage, "output_tokens", 0
-                    )
-                    if input_t:
-                        total_input_tokens += input_t
-                    if output_t:
-                        total_output_tokens += output_t
+                action_usage = getattr(action, "usage_metadata", None) or getattr(
+                    action, "usage", None
+                )
+                if action_usage is not None:
+                    _accumulate_usage(usage_totals, action_usage)
 
         parts = None
         if content and hasattr(content, "parts"):
@@ -288,13 +326,7 @@ async def _collect_events_async(events) -> tuple:
                         }
                     )
 
-    attrs = {}
-    if total_input_tokens:
-        attrs["neatlogs.llm.token_count.prompt"] = total_input_tokens
-    if total_output_tokens:
-        attrs["neatlogs.llm.token_count.completion"] = total_output_tokens
-    if total_input_tokens and total_output_tokens:
-        attrs["neatlogs.llm.token_count.total"] = total_input_tokens + total_output_tokens
+    attrs = _usage_attributes(usage_totals)
 
     if last_content:
         text_parts = []

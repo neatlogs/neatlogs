@@ -744,10 +744,10 @@ def _set_usage(span: Any, usage: Any) -> None:
     if total is not None:
         span.set_attribute("neatlogs.llm.token_count.total", total)
     cache_read = usage.get("cache_read_tokens")
-    if cache_read:
+    if cache_read is not None:
         span.set_attribute("neatlogs.llm.token_count.cache_read", cache_read)
     reasoning = usage.get("reasoning_tokens")
-    if reasoning:
+    if reasoning is not None:
         span.set_attribute("neatlogs.llm.token_count.reasoning", reasoning)
 
 

@@ -191,7 +191,7 @@ def _patch_completions(completions: Any) -> None:
         start = time.perf_counter()
         try:
             response = orig_create(*args, **kwargs)
-        except Exception as e:
+        except BaseException as e:
             _err(span, e)
             raise
 
@@ -237,7 +237,7 @@ def _patch_async_completions(completions: Any) -> None:
         start = time.perf_counter()
         try:
             response = await orig_create(*args, **kwargs)
-        except Exception as e:
+        except BaseException as e:
             _err(span, e)
             raise
 
@@ -268,7 +268,7 @@ def _patch_responses(responses: Any) -> None:
         start = time.perf_counter()
         try:
             response = orig_create(*args, **kwargs)
-        except Exception as e:
+        except BaseException as e:
             _err(span, e)
             raise
         if kwargs.get("stream", False):
@@ -292,7 +292,7 @@ def _patch_async_responses(responses: Any) -> None:
         start = time.perf_counter()
         try:
             response = await orig_create(*args, **kwargs)
-        except Exception as e:
+        except BaseException as e:
             _err(span, e)
             raise
         if kwargs.get("stream", False):
@@ -365,7 +365,7 @@ def _patch_embeddings(embeddings: Any, sync: bool = True) -> None:
             start = time.perf_counter()
             try:
                 response = orig(*args, **kwargs)
-            except Exception as e:
+            except BaseException as e:
                 _err(span, e)
                 raise
             _finalize(span, response, (time.perf_counter() - start) * 1000)
@@ -382,7 +382,7 @@ def _patch_embeddings(embeddings: Any, sync: bool = True) -> None:
             start = time.perf_counter()
             try:
                 response = await orig(*args, **kwargs)
-            except Exception as e:
+            except BaseException as e:
                 _err(span, e)
                 raise
             _finalize(span, response, (time.perf_counter() - start) * 1000)
@@ -593,7 +593,7 @@ def _ok(span, duration_ms):
     span.end()
 
 
-def _err(span: Any, e: Exception) -> None:
+def _err(span: Any, e: BaseException) -> None:
     span.set_status(StatusCode.ERROR, str(e))
     span.record_exception(e)
     span.end()
@@ -627,7 +627,7 @@ def _patch_method(
             start = time.perf_counter()
             try:
                 response = await orig(*args, **kwargs)
-            except Exception as e:
+            except BaseException as e:
                 _err(span, e)
                 raise
             try:
@@ -648,7 +648,7 @@ def _patch_method(
             start = time.perf_counter()
             try:
                 response = orig(*args, **kwargs)
-            except Exception as e:
+            except BaseException as e:
                 _err(span, e)
                 raise
             try:

@@ -117,24 +117,28 @@ def _extract_usage(response: Any) -> dict:
             v = sum(x for x in v if isinstance(x, (int, float)))
         return v
 
-    prompt = _val("input_tokens") or _val("prompt_tokens")
-    completion = _val("output_tokens") or _val("completion_tokens")
+    prompt = _val("input_tokens")
+    if prompt is None:
+        prompt = _val("prompt_tokens")
+    completion = _val("output_tokens")
+    if completion is None:
+        completion = _val("completion_tokens")
     total = _val("total_tokens")
     cache_read = _val("cache_read_tokens")
     cache_write = _val("cache_write_tokens")
     reasoning = _val("reasoning_tokens")
 
-    if prompt:
+    if prompt is not None:
         attrs["neatlogs.llm.token_count.prompt"] = prompt
-    if completion:
+    if completion is not None:
         attrs["neatlogs.llm.token_count.completion"] = completion
-    if total:
+    if total is not None:
         attrs["neatlogs.llm.token_count.total"] = total
-    if cache_read:
+    if cache_read is not None:
         attrs["neatlogs.llm.token_count.cache_read"] = cache_read
-    if cache_write:
+    if cache_write is not None:
         attrs["neatlogs.llm.token_count.cache_write"] = cache_write
-    if reasoning:
+    if reasoning is not None:
         attrs["neatlogs.llm.token_count.reasoning"] = reasoning
     return attrs
 
@@ -823,12 +827,13 @@ def _finalize_model_stream(span: Any, chunks: list) -> None:
             ("output_tokens", "completion"),
             ("total_tokens", "total"),
             ("cache_read_tokens", "cache_read"),
+            ("cache_write_tokens", "cache_write"),
             ("reasoning_tokens", "reasoning"),
         ):
             v = getattr(usage, src, None)
             if v is None and isinstance(usage, dict):
                 v = usage.get(src)
-            if v:
+            if v is not None:
                 span.set_attribute(f"neatlogs.llm.token_count.{dst}", v)
     span.set_status(StatusCode.OK)
     span.end()
@@ -898,7 +903,7 @@ def _finalize_model(span: Any, result: Any) -> None:
             v = getattr(usage, src, None)
             if v is None and isinstance(usage, dict):
                 v = usage.get(src)
-            if v:
+            if v is not None:
                 span.set_attribute(f"neatlogs.llm.token_count.{dst}", v)
     span.set_status(StatusCode.OK)
     span.end()
